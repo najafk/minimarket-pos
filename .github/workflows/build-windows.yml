@@ -1,0 +1,81 @@
+name: Build Windows Installer (.exe)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Run automated tests
+        run: |
+          python -m unittest discover -s tests -v
+          python test_phase2.py
+          python test_phase5.py
+          python test_phase6.py
+
+      - name: Build KasirMinimarket.exe (PyInstaller)
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-data escpos src/main.py
+          Copy-Item README.md dist\KasirMinimarket\README.md -Force
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\KasirMinimarket\* -DestinationPath dist\KasirMinimarket-Windows-Portable.zip -Force
+
+      - name: Build Windows Setup.exe (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "installer\KasirMinimarket.iss"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KasirMinimarket-Windows
+          path: |
+            dist/installer/KasirMinimarket-Setup.exe
+            dist/KasirMinimarket-Windows-Portable.zip
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Kasir Minimarket ${{ github.ref_name }}"
+          body: |
+            ## Instalasi Mudah untuk Pengguna Windows (Tanpa Perlu Install Python!)
+
+            Pilih salah satu file di bawah:
+            1. **`KasirMinimarket-Setup.exe`** *(Disarankan untuk orang awam)* — Klik ganda → Next → Install → Finish. Otomatis membuat ikon **Kasir Minimarket** di Desktop.
+            2. **`KasirMinimarket-Windows-Portable.zip`** — Ekstrak ke `D:\KasirMinimarket\`, lalu klik ganda `KasirMinimarket.exe`.
+
+            **Akun Login Bawaan:**
+            - Admin: `admin` / `admin123`
+            - Kasir: `kasir1` / `kasir123`
+          files: |
+            dist/installer/KasirMinimarket-Setup.exe
+            dist/KasirMinimarket-Windows-Portable.zip

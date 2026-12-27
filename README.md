@@ -13,13 +13,23 @@ Aplikasi kasir (Point of Sale) dan manajemen inventaris **100% offline** untuk o
 
 ---
 
-## Cara Cepat 1-Klik di Windows (Tanpa Ketik Perintah)
+## Cara Install untuk Orang Awam *(Tanpa Perlu Install Python!)*
 
-1. Pastikan **Python 3.11 atau 3.12** sudah terpasang di Windows (wajib centang *Add Python to PATH* saat instalasi).
-2. Copy folder `minimarket-pos` ke PC Windows.
-3. Klik ganda **`install_windows.bat`** (cukup sekali di awal untuk membuat `.venv` dan memasang semua dependensi).
-4. Klik ganda **`jalankan_kasir.bat`** untuk langsung membuka aplikasi kasir tanpa jendela CMD.
-5. *(Opsional untuk dipasang di PC kasir lain tanpa Python)* Klik ganda **`build_exe.bat`** — hasilnya ada di `dist\KasirMinimarket\KasirMinimarket.exe`.
+### Pilihan A — Pakai Installer `KasirMinimarket-Setup.exe` *(Paling Mudah)*
+1. Buka halaman **Releases** (atau tab **Actions → Build Windows Installer**) di repository GitHub ini.
+2. Unduh file **`KasirMinimarket-Setup.exe`** (atau **`KasirMinimarket-Windows-Portable.zip`**).
+3. Klik ganda `KasirMinimarket-Setup.exe` → **Next → Install → Finish**.
+4. Ikon **Kasir Minimarket** langsung muncul di Desktop — **tidak perlu install Python atau buka terminal sama sekali!**
+   - Lokasi default: `C:\KasirMinimarket\` (atau pilih `D:\KasirMinimarket\` saat instalasi agar database aman bila Windows di-install ulang).
+
+### Pilihan B — Install dari Source Code *(Otomatis Install Python jika Belum Ada)*
+1. Unduh ZIP repository (`Code → Download ZIP`) lalu ekstrak ke **`D:\KasirMinimarket\`**.
+2. Klik ganda **`install_windows.bat`**:
+   - Jika PC belum punya Python 3.11+, script akan **otomatis mengunduh & memasang Python 3.12** (via `winget` atau installer resmi `python.org`).
+   - Memasang semua dependensi (`PySide6`, `python-escpos`, `pyusb`, `openpyxl`) ke `.venv`.
+   - Otomatis membuat ikon shortcut **Kasir Minimarket** di Desktop.
+3. Selanjutnya cukup klik ganda ikon **Kasir Minimarket** di Desktop (atau **`jalankan_kasir.bat`**).
+4. *(Opsional)* Klik ganda **`build_exe.bat`** untuk mem-build `KasirMinimarket.exe` (dan `KasirMinimarket-Setup.exe` bila Inno Setup 6 terpasang).
 
 ### Cara Manual (PowerShell / CMD)
 
