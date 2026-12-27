@@ -1,0 +1,615 @@
+"""Layanan import data produk dari Excel (.xlsx) & CSV (.csv) serta generator template Excel.
+
+Dirancang agar mudah membaca ekspor daftar barang dari berbagai aplikasi kasir lain
+(SID Retail PRO, iPOS 5, Kasir Pintar, atau tabel Excel manual) melalui pemetaan
+alias nama kolom otomatis.
+"""
+
+from contextlib import closing
+import csv
+from datetime import datetime
+from pathlib import Path
+import re
+from typing import Any, Optional, Union
+
+from src import database
+
+DbPath = Optional[Union[str, Path]]
+
+# Alias nama kolom fleksibel (semua dinormalisasi ke lowercase tanpa simbol berlebih)
+_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "barcode": (
+        "barcode",
+        "kode",
+        "kode barang",
+        "kode item",
+        "kode produk",
+        "sku",
+        "plu",
+        "kode barcode",
+    ),
+    "nama": (
+        "nama",
+        "nama barang",
+        "nama produk",
+        "nama item",
+        "barang",
+        "produk",
+        "item",
+        "deskripsi",
+    ),
+    "kategori": (
+        "kategori",
+        "category",
+        "jenis",
+        "departemen",
+        "grup",
+        "group",
+        "golongan",
+    ),
+    "satuan": (
+        "satuan",
+        "unit",
+        "uom",
+        "satuan jual",
+    ),
+    "is_curah": (
+        "is curah",
+        "curah",
+        "timbangan",
+        "desimal",
+        "barang curah",
+        "tipe",
+    ),
+    "harga_beli": (
+        "harga beli",
+        "hpp",
+        "harga pokok",
+        "modal",
+        "beli",
+        "cost",
+        "harga modal",
+    ),
+    "harga_jual": (
+        "harga jual",
+        "harga",
+        "jual",
+        "harga eceran",
+        "harga normal",
+        "price",
+        "harga satuan",
+    ),
+    "stok": (
+        "stok",
+        "stock",
+        "qty",
+        "jumlah",
+        "saldo",
+        "sisa stok",
+        "stok awal",
+    ),
+    "stok_minimum": (
+        "stok minimum",
+        "stok min",
+        "min stok",
+        "minimum",
+        "batas minimum",
+        "min stock",
+    ),
+    "grosir": (
+        "grosir",
+        "harga grosir",
+        "tiers",
+        "tier grosir",
+    ),
+}
+
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _normalize_header(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    text = re.sub(r"[_\-/]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _parse_number(raw: Any, default: float = 0.0) -> float:
+    """Mengubah nilai angka Excel/CSV (termasuk 'Rp 15.000', '12,5', dll.) menjadi float."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Nilai angka tidak valid: {raw!r}")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+
+    text = str(raw).strip()
+    if not text or text == "-":
+        return default
+
+    # Hapus prefiks mata uang dan spasi
+    cleaned = re.sub(r"(?i)rp\.?", "", text).replace(" ", "")
+
+    # Deteksi pemisah ribuan Indonesia (mis. "15.000" atau "1.250.000") vs desimal ("1.5" / "1,5")
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        # "1,5" -> desimal; "15,000" -> ribuan jika tepat 3 digit di belakang koma
+        parts = cleaned.split(",")
+        if len(parts) == 2 and len(parts[1]) == 3 and parts[0].isdigit():
+            cleaned = "".join(parts)
+        else:
+            cleaned = cleaned.replace(",", ".")
+    elif "." in cleaned:
+        parts = cleaned.split(".")
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and parts[0].lstrip("-").isdigit()):
+            # Contoh: "15.000" atau "1.250.000"
+            cleaned = "".join(parts)
+
+    try:
+        return float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Format angka tidak valid: {raw!r}") from exc
+
+
+def _parse_is_curah(raw: Any) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    if isinstance(raw, (int, float)):
+        return 1 if int(raw) == 1 else 0
+
+    text = str(raw).strip().lower()
+    if text in ("1", "ya", "yes", "true", "curah", "timbangan", "desimal", "y"):
+        return 1
+    return 0
+
+
+def _parse_grosir_string(raw: Any) -> list[tuple[float, float]]:
+    """Mem-parsing format ringkas grosir seperti '10:2700; 24:2500' atau '10=2700|24=2500'."""
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text or text == "-":
+        return []
+
+    tiers: list[tuple[float, float]] = []
+    for chunk in re.split(r"[;|,\n]+", text):
+        part = chunk.strip()
+        if not part:
+            continue
+        match = re.split(r"[:=]", part, maxsplit=1)
+        if len(match) != 2:
+            raise ValueError(f"Format kolom grosir tidak valid: '{part}' (gunakan contoh '10:2700;24:2500').")
+        min_qty = _parse_number(match[0].replace(">=", "").replace("≥", ""))
+        harga = _parse_number(match[1])
+        if min_qty <= 0 or harga < 0:
+            raise ValueError(f"Nilai tier grosir tidak valid: '{part}'.")
+        tiers.append((min_qty, harga))
+    return tiers
+
+
+def _map_headers(raw_headers: list[Any]) -> tuple[dict[str, int], list[tuple[int, int]]]:
+    """Memetakan indeks header Excel/CSV ke field produk & pasangan kolom grosir."""
+    normalized = [_normalize_header(h) for h in raw_headers]
+    col_map: dict[str, int] = {}
+
+    for canonical, aliases in _COLUMN_ALIASES.items():
+        for idx, hdr in enumerate(normalized):
+            if hdr in aliases and canonical not in col_map:
+                col_map[canonical] = idx
+                break
+
+    # Deteksi pasangan kolom opsional: grosir_min_1 / grosir_harga_1, dst.
+    tier_pairs: list[tuple[int, int]] = []
+    for slot in ("1", "2", "3", ""):
+        suffix = f" {slot}" if slot else ""
+        min_aliases = {f"grosir min{suffix}", f"min grosir{suffix}", f"min qty{suffix}"}
+        price_aliases = {f"grosir harga{suffix}", f"harga grosir{suffix}"}
+        min_idx = next((i for i, h in enumerate(normalized) if h in min_aliases), None)
+        price_idx = next((i for i, h in enumerate(normalized) if h in price_aliases), None)
+        if min_idx is not None and price_idx is not None:
+            tier_pairs.append((min_idx, price_idx))
+
+    return col_map, tier_pairs
+
+
+def _read_raw_rows(file_path: Path) -> list[list[Any]]:
+    suffix = file_path.suffix.lower()
+    if suffix == ".xlsx":
+        try:
+            import openpyxl  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "Library 'openpyxl' belum terpasang. Jalankan 'pip install openpyxl'."
+            ) from exc
+
+        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+        try:
+            sheet = wb.active
+            return [list(row) for row in sheet.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+
+    if suffix in (".csv", ".txt"):
+        content = file_path.read_text(encoding="utf-8-sig")
+        sample = content[:4096]
+        delimiter = ","
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+            delimiter = dialect.delimiter
+        except csv.Error:
+            if ";" in sample and "," not in sample.splitlines()[0]:
+                delimiter = ";"
+        reader = csv.reader(content.splitlines(), delimiter=delimiter)
+        return [list(row) for row in reader]
+
+    raise ValueError(
+        f"Format file '{suffix}' belum didukung. Gunakan file Excel (.xlsx) atau CSV (.csv)."
+    )
+
+
+def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
+    """Membaca & memvalidasi baris produk dari file ``.xlsx`` atau ``.csv``.
+
+    Returns:
+        Dict berisi ``rows`` (daftar produk tervalidasi siap simpan),
+        ``errors`` (daftar dict ``row`` & ``message``), serta ``detected_columns``.
+    """
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"File import tidak ditemukan: {path}")
+
+    raw_rows = _read_raw_rows(path)
+    if not raw_rows:
+        raise ValueError("File Excel/CSV kosong.")
+
+    # Cari baris header pertama yang tidak kosong
+    header_row_idx = 0
+    while header_row_idx < len(raw_rows) and not any(
+        str(c or "").strip() for c in raw_rows[header_row_idx]
+    ):
+        header_row_idx += 1
+
+    if header_row_idx >= len(raw_rows):
+        raise ValueError("Header kolom tidak ditemukan di dalam file.")
+
+    headers = raw_rows[header_row_idx]
+    col_map, tier_pairs = _map_headers(headers)
+
+    if "nama" not in col_map:
+        raise ValueError(
+            "Kolom nama produk tidak ditemukan. Pastikan ada header seperti "
+            "'nama', 'nama_barang', atau 'nama_produk'."
+        )
+
+    parsed_rows: list[dict] = []
+    errors: list[dict] = []
+
+    def _cell(row: list[Any], field: str) -> Any:
+        idx = col_map.get(field)
+        if idx is None or idx >= len(row):
+            return None
+        return row[idx]
+
+    for offset, row in enumerate(raw_rows[header_row_idx + 1 :], start=header_row_idx + 2):
+        if not any(str(c or "").strip() for c in row):
+            continue
+
+        try:
+            raw_nama = _cell(row, "nama")
+            nama = str(raw_nama or "").strip()
+            if not nama:
+                raise ValueError("Nama barang kosong.")
+
+            raw_barcode = _cell(row, "barcode")
+            barcode: Optional[str]
+            if raw_barcode is None or str(raw_barcode).strip() == "":
+                barcode = None
+            elif isinstance(raw_barcode, float) and raw_barcode.is_integer():
+                barcode = str(int(raw_barcode))
+            else:
+                barcode = str(raw_barcode).strip()
+
+            kategori = str(_cell(row, "kategori") or "").strip() or None
+            satuan = str(_cell(row, "satuan") or "pcs").strip() or "pcs"
+            is_curah = _parse_is_curah(_cell(row, "is_curah"))
+
+            harga_beli = _parse_number(_cell(row, "harga_beli"), default=0.0)
+            harga_jual = _parse_number(_cell(row, "harga_jual"), default=0.0)
+            stok = _parse_number(_cell(row, "stok"), default=0.0)
+            stok_minimum = _parse_number(_cell(row, "stok_minimum"), default=5.0)
+
+            if harga_beli < 0 or harga_jual < 0 or stok < 0 or stok_minimum < 0:
+                raise ValueError("Harga dan stok tidak boleh bernilai negatif.")
+            if is_curah == 0 and not float(stok).is_integer():
+                raise ValueError(
+                    f"Stok desimal ({stok}) tidak valid untuk barang non-curah '{nama}'. "
+                    "Isi kolom is_curah=1 jika barang timbangan/curah."
+                )
+
+            tiers: list[tuple[float, float]] = []
+            if "grosir" in col_map:
+                tiers.extend(_parse_grosir_string(_cell(row, "grosir")))
+            for min_idx, price_idx in tier_pairs:
+                m_val = row[min_idx] if min_idx < len(row) else None
+                p_val = row[price_idx] if price_idx < len(row) else None
+                if str(m_val or "").strip() and str(p_val or "").strip():
+                    mq = _parse_number(m_val)
+                    hp = _parse_number(p_val)
+                    if mq <= 0 or hp < 0:
+                        raise ValueError("Nilai kolom grosir_min / grosir_harga tidak valid.")
+                    tiers.append((mq, hp))
+
+            # Deduplikasi tier berdasarkan min_qty
+            unique_tiers: dict[float, float] = {}
+            for mq, hp in tiers:
+                unique_tiers[mq] = hp
+
+            parsed_rows.append(
+                {
+                    "row_number": offset,
+                    "barcode": barcode,
+                    "nama": nama,
+                    "kategori": kategori,
+                    "satuan": satuan,
+                    "is_curah": is_curah,
+                    "harga_beli": round(harga_beli, 2),
+                    "harga_jual": round(harga_jual, 2),
+                    "stok": round(stok, 4),
+                    "stok_minimum": round(stok_minimum, 4),
+                    "tiers": sorted(unique_tiers.items()),
+                }
+            )
+        except ValueError as exc:
+            errors.append({"row": offset, "message": str(exc)})
+
+    return {
+        "rows": parsed_rows,
+        "errors": errors,
+        "detected_columns": sorted(col_map.keys()),
+    }
+
+
+def import_products_from_file(
+    file_path: Union[str, Path],
+    user_id: int,
+    on_duplicate: str = "update",
+    db_path: DbPath = None,
+) -> dict:
+    """Mengimpor data produk dari Excel/CSV ke database SQLite secara atomik.
+
+    Args:
+        file_path: Path file ``.xlsx`` atau ``.csv``.
+        user_id: ID operator yang melakukan import (untuk log ``stock_movements``).
+        on_duplicate: ``'update'`` (perbarui barang yang sudah ada) atau ``'skip'`` (lewati).
+        db_path: Opsional path database target.
+    """
+    if on_duplicate not in ("update", "skip"):
+        raise ValueError("on_duplicate harus 'update' atau 'skip'.")
+
+    parsed = parse_excel_or_csv(file_path)
+    rows = parsed["rows"]
+    errors = list(parsed["errors"])
+
+    inserted = 0
+    updated = 0
+    skipped = 0
+    now_str = _now_str()
+    source_name = Path(file_path).name
+
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            category_rows = conn.execute("SELECT id, nama_kategori FROM categories;").fetchall()
+            category_map: dict[str, int] = {
+                str(r["nama_kategori"]).strip().lower(): int(r["id"]) for r in category_rows
+            }
+
+            for item in rows:
+                category_id: Optional[int] = None
+                if item["kategori"]:
+                    cat_key = item["kategori"].strip().lower()
+                    if cat_key not in category_map:
+                        cursor = conn.execute(
+                            "INSERT OR IGNORE INTO categories (nama_kategori) VALUES (?);",
+                            (item["kategori"].strip(),),
+                        )
+                        if cursor.lastrowid:
+                            category_map[cat_key] = int(cursor.lastrowid)
+                        else:
+                            cat_row = conn.execute(
+                                "SELECT id FROM categories WHERE LOWER(nama_kategori) = ?;",
+                                (cat_key,),
+                            ).fetchone()
+                            if cat_row is not None:
+                                category_map[cat_key] = int(cat_row["id"])
+                    category_id = category_map.get(cat_key)
+
+                # Cari produk eksisting berdasarkan barcode (prioritas) atau nama jika barcode kosong
+                existing = None
+                if item["barcode"] is not None:
+                    existing = conn.execute(
+                        "SELECT id, stok FROM products WHERE barcode = ?;",
+                        (item["barcode"],),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        "SELECT id, stok FROM products WHERE LOWER(nama) = LOWER(?);",
+                        (item["nama"],),
+                    ).fetchone()
+
+                if existing is not None:
+                    if on_duplicate == "skip":
+                        skipped += 1
+                        continue
+
+                    pid = int(existing["id"])
+                    old_stok = float(existing["stok"])
+                    new_stok = float(item["stok"])
+
+                    conn.execute(
+                        """
+                        UPDATE products
+                        SET nama = ?, category_id = COALESCE(?, category_id),
+                            satuan = ?, is_curah = ?, harga_beli = ?, harga_jual = ?,
+                            stok = ?, stok_minimum = ?, is_active = 1, updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            item["nama"],
+                            category_id,
+                            item["satuan"],
+                            item["is_curah"],
+                            item["harga_beli"],
+                            item["harga_jual"],
+                            new_stok,
+                            item["stok_minimum"],
+                            now_str,
+                            pid,
+                        ),
+                    )
+                    if item["tiers"]:
+                        conn.execute("DELETE FROM product_tiers WHERE product_id = ?;", (pid,))
+                        for min_qty, harga_satuan in item["tiers"]:
+                            conn.execute(
+                                """
+                                INSERT INTO product_tiers (product_id, min_qty, harga_satuan)
+                                VALUES (?, ?, ?);
+                                """,
+                                (pid, min_qty, harga_satuan),
+                            )
+
+                    diff_stok = round(new_stok - old_stok, 4)
+                    if diff_stok != 0:
+                        conn.execute(
+                            """
+                            INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
+                            VALUES (?, 'opname', ?, ?, ?, ?);
+                            """,
+                            (pid, diff_stok, f"Import update ({source_name})", user_id, now_str),
+                        )
+                    updated += 1
+                else:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO products (
+                            barcode, nama, category_id, satuan, is_curah,
+                            harga_beli, harga_jual, stok, stok_minimum, is_active, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
+                        """,
+                        (
+                            item["barcode"],
+                            item["nama"],
+                            category_id,
+                            item["satuan"],
+                            item["is_curah"],
+                            item["harga_beli"],
+                            item["harga_jual"],
+                            item["stok"],
+                            item["stok_minimum"],
+                            now_str,
+                        ),
+                    )
+                    pid = int(cursor.lastrowid)
+                    for min_qty, harga_satuan in item["tiers"]:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO product_tiers (product_id, min_qty, harga_satuan)
+                            VALUES (?, ?, ?);
+                            """,
+                            (pid, min_qty, harga_satuan),
+                        )
+                    if item["stok"] > 0:
+                        conn.execute(
+                            """
+                            INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
+                            VALUES (?, 'masuk', ?, ?, ?, ?);
+                            """,
+                            (pid, item["stok"], f"Import baru ({source_name})", user_id, now_str),
+                        )
+                    inserted += 1
+
+    return {
+        "total_rows": len(rows) + len(errors),
+        "inserted": inserted,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+        "detected_columns": parsed["detected_columns"],
+    }
+
+
+def create_import_template(output_path: Union[str, Path]) -> Path:
+    """Membuat file template Excel (.xlsx) siap isi untuk import produk toko lain."""
+    try:
+        import openpyxl  # type: ignore[import-not-found]
+        from openpyxl.styles import Alignment, Font, PatternFill  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Library 'openpyxl' belum terpasang. Jalankan 'pip install openpyxl'."
+        ) from exc
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data_Produk"
+
+    headers = [
+        "barcode",
+        "nama_barang",
+        "kategori",
+        "satuan",
+        "is_curah",
+        "harga_beli",
+        "harga_jual",
+        "stok",
+        "stok_minimum",
+        "grosir",
+    ]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center")
+
+    samples = [
+        ["8991002101122", "Kopi Kapal Api 65g", "Makanan & Minuman", "pcs", 0, 5200, 6500, 48, 10, "10:6000;24:5700"],
+        ["8991002102233", "Teh Celup Box 25s", "Makanan & Minuman", "box", 0, 6000, 7500, 30, 5, "12:7000"],
+        ["CURAH-TELUR01", "Telur Ayam Negeri Curah", "Sembako & Curah", "kg", 1, 25000, 28500, 18.5, 5, "5:27500"],
+    ]
+    for row in samples:
+        ws.append(row)
+
+    widths = [18, 28, 22, 10, 10, 14, 14, 10, 14, 22]
+    for idx, width in enumerate(widths, start=1):
+        col_letter = openpyxl.utils.get_column_letter(idx)
+        ws.column_dimensions[col_letter].width = width
+
+    guide = wb.create_sheet("Petunjuk")
+    guide_rows = [
+        ["PETUNJUK IMPORT DATA BARANG DARI EXCEL / APLIKASI LAIN"],
+        ["1. Kolom wajib minimal adalah 'nama_barang' (atau 'nama' / 'nama_produk')."],
+        ["2. Nama kolom dari aplikasi lain (mis. 'kode_barang', 'hpp', 'harga', 'qty') otomatis dikenali."],
+        ["3. Isi 'is_curah' dengan 1 (atau 'Ya') untuk barang timbangan/desimal (kg/liter), 0 untuk barang satuan."],
+        ["4. Kolom 'grosir' bersifat opsional, format: 'min_qty:harga;min_qty2:harga2' (contoh: 10:6000;24:5700)."],
+        ["5. Jika barcode sudah terdaftar, pilih mode 'Perbarui' untuk update harga/stok atau 'Lewati' saat import."],
+    ]
+    for grow in guide_rows:
+        guide.append(grow)
+    guide.column_dimensions["A"].width = 90
+
+    wb.save(dest)
+    return dest

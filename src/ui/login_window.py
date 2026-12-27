@@ -1,0 +1,152 @@
+"""Jendela Login aplikasi Kasir & Inventaris Minimarket (PySide6)."""
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.models import user_repo
+
+
+class LoginWindow(QWidget):
+    """Halaman autentikasi username & password dengan verifikasi PBKDF2."""
+
+    login_successful = Signal(dict)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Login - Aplikasi Kasir & Inventaris Minimarket")
+        self.setMinimumSize(460, 420)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(32, 32, 32, 32)
+        outer_layout.addStretch(1)
+
+        card_row = QHBoxLayout()
+        card_row.addStretch(1)
+
+        card = QFrame()
+        card.setObjectName("LoginCard")
+        card.setFixedWidth(380)
+
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(28, 28, 28, 28)
+        card_layout.setSpacing(12)
+
+        title_label = QLabel("MINIMARKET POS")
+        title_label.setObjectName("PageTitle")
+        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        subtitle_label = QLabel("Sistem Kasir & Inventaris Desktop (Offline)")
+        subtitle_label.setObjectName("MutedLabel")
+        subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("ErrorLabel")
+        self.error_label.setWordWrap(True)
+        self.error_label.setVisible(False)
+
+        username_label = QLabel("Username")
+        username_label.setStyleSheet("font-weight: 600;")
+        self.username_input = QLineEdit()
+        self.username_input.setPlaceholderText("Masukkan username (contoh: admin / kasir1)")
+        self.username_input.returnPressed.connect(self._focus_password)
+
+        password_label = QLabel("Password")
+        password_label.setStyleSheet("font-weight: 600;")
+        self.password_input = QLineEdit()
+        self.password_input.setPlaceholderText("Masukkan password")
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.returnPressed.connect(self._handle_login)
+
+        self.show_password_checkbox = QCheckBox("Tampilkan password")
+        self.show_password_checkbox.toggled.connect(self._toggle_password_visibility)
+
+        self.login_button = QPushButton("Masuk ke Aplikasi")
+        self.login_button.setObjectName("PrimaryButton")
+        self.login_button.setMinimumHeight(40)
+        self.login_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.login_button.clicked.connect(self._handle_login)
+
+        hint_label = QLabel("Mode 100% Offline • SQLite Lokal")
+        hint_label.setObjectName("MutedLabel")
+        hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        card_layout.addWidget(title_label)
+        card_layout.addWidget(subtitle_label)
+        card_layout.addSpacing(4)
+        card_layout.addWidget(self.error_label)
+        card_layout.addWidget(username_label)
+        card_layout.addWidget(self.username_input)
+        card_layout.addWidget(password_label)
+        card_layout.addWidget(self.password_input)
+        card_layout.addWidget(self.show_password_checkbox)
+        card_layout.addSpacing(6)
+        card_layout.addWidget(self.login_button)
+        card_layout.addSpacing(4)
+        card_layout.addWidget(hint_label)
+
+        card_row.addWidget(card)
+        card_row.addStretch(1)
+
+        outer_layout.addLayout(card_row)
+        outer_layout.addStretch(1)
+
+        self.username_input.setFocus()
+
+    def _focus_password(self) -> None:
+        self.password_input.setFocus()
+        self.password_input.selectAll()
+
+    def _toggle_password_visibility(self, checked: bool) -> None:
+        mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        self.password_input.setEchoMode(mode)
+
+    def _show_error(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.setVisible(True)
+
+    def _handle_login(self) -> None:
+        username = self.username_input.text().strip()
+        password = self.password_input.text()
+
+        if not username or not password:
+            self._show_error("Username dan password wajib diisi.")
+            if not username:
+                self.username_input.setFocus()
+            else:
+                self.password_input.setFocus()
+            return
+
+        try:
+            user = user_repo.authenticate_user(username, password)
+        except Exception as exc:  # pragma: no cover - proteksi UI desktop
+            self._show_error(f"Gagal mengakses database: {exc}")
+            return
+
+        if user is None:
+            self._show_error("Username atau password salah. Silakan coba lagi.")
+            self.password_input.clear()
+            self.password_input.setFocus()
+            return
+
+        self.error_label.setVisible(False)
+        self.password_input.clear()
+        self.login_successful.emit(user)
+
+    def reset_form(self) -> None:
+        """Mengosongkan form login (dipanggil saat logout)."""
+        self.username_input.clear()
+        self.password_input.clear()
+        self.show_password_checkbox.setChecked(False)
+        self.error_label.setVisible(False)
+        self.username_input.setFocus()

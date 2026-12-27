@@ -1,0 +1,986 @@
+"""Tampilan Master Produk (CRUD barang, kategori, barang curah, & harga grosir bertingkat)."""
+
+from pathlib import Path
+import sqlite3
+from typing import Optional
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.models import product_repo
+from src.services import excel_import_service
+from src.ui.styles import (
+    COLOR_INACTIVE_BG,
+    COLOR_INACTIVE_FG,
+    COLOR_STOCK_LOW_BG,
+    COLOR_STOCK_LOW_FG,
+    COLOR_STOCK_OUT_BG,
+    COLOR_STOCK_OUT_FG,
+    format_qty,
+    format_rupiah,
+)
+
+
+class ProductDialog(QDialog):
+    """Dialog Tambah / Edit Produk beserta pengaturan Harga Grosir Bertingkat."""
+
+    def __init__(
+        self,
+        product: Optional[dict] = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.product = product
+        self.is_edit = product is not None
+        self.setWindowTitle(
+            f"Edit Produk — {product['nama']}" if self.is_edit else "Tambah Produk Baru"
+        )
+        self.setMinimumSize(640, 620)
+        self._build_ui()
+        self._load_categories()
+        if self.is_edit:
+            self._populate_fields()
+        else:
+            self._on_curah_toggled(False)
+
+    def _build_ui(self) -> None:
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(18, 18, 18, 18)
+        main_layout.setSpacing(12)
+
+        # === Informasi Dasar Produk ===
+        info_group = QGroupBox("Informasi Produk")
+        form = QFormLayout(info_group)
+        form.setSpacing(10)
+
+        self.barcode_input = QLineEdit()
+        self.barcode_input.setPlaceholderText("Scan atau ketik barcode / SKU (opsional)")
+
+        self.nama_input = QLineEdit()
+        self.nama_input.setPlaceholderText("Contoh: Mie Instan Goreng / Beras Premium Curah")
+
+        cat_row = QHBoxLayout()
+        self.category_combo = QComboBox()
+        self.add_category_btn = QPushButton("+ Kategori")
+        self.add_category_btn.setFixedWidth(100)
+        self.add_category_btn.clicked.connect(self._handle_add_category)
+        cat_row.addWidget(self.category_combo, 1)
+        cat_row.addWidget(self.add_category_btn)
+
+        self.satuan_combo = QComboBox()
+        self.satuan_combo.setEditable(True)
+        self.satuan_combo.addItems(["pcs", "kg", "liter", "dus", "pack", "botol", "renceng"])
+
+        self.is_curah_checkbox = QCheckBox(
+            "Barang curah / timbangan (mendukung qty desimal, mis. 0.5 kg / 1.25 liter)"
+        )
+        self.is_curah_checkbox.toggled.connect(self._on_curah_toggled)
+
+        self.harga_beli_spin = QDoubleSpinBox()
+        self.harga_beli_spin.setRange(0.0, 100_000_000.0)
+        self.harga_beli_spin.setDecimals(0)
+        self.harga_beli_spin.setSingleStep(500.0)
+        self.harga_beli_spin.setPrefix("Rp ")
+        self.harga_beli_spin.setGroupSeparatorShown(True)
+
+        self.harga_jual_spin = QDoubleSpinBox()
+        self.harga_jual_spin.setRange(0.0, 100_000_000.0)
+        self.harga_jual_spin.setDecimals(0)
+        self.harga_jual_spin.setSingleStep(500.0)
+        self.harga_jual_spin.setPrefix("Rp ")
+        self.harga_jual_spin.setGroupSeparatorShown(True)
+
+        self.stok_spin = QDoubleSpinBox()
+        self.stok_spin.setRange(0.0, 1_000_000.0)
+
+        self.stok_min_spin = QDoubleSpinBox()
+        self.stok_min_spin.setRange(0.0, 1_000_000.0)
+        self.stok_min_spin.setValue(5.0)
+
+        self.is_active_checkbox = QCheckBox("Produk aktif (tampil di layar kasir POS)")
+        self.is_active_checkbox.setChecked(True)
+
+        form.addRow("Barcode / SKU:", self.barcode_input)
+        form.addRow("Nama Produk *:", self.nama_input)
+        form.addRow("Kategori:", cat_row)
+        form.addRow("Satuan *:", self.satuan_combo)
+        form.addRow("", self.is_curah_checkbox)
+        form.addRow("HPP (Harga Beli):", self.harga_beli_spin)
+        form.addRow("Harga Jual Normal:", self.harga_jual_spin)
+        form.addRow(
+            "Stok Saat Ini:" if self.is_edit else "Stok Awal:",
+            self.stok_spin,
+        )
+        if self.is_edit:
+            self.stok_spin.setEnabled(False)
+            stok_note = QLabel(
+                "Catatan: Perubahan stok produk yang sudah ada dilakukan melalui menu "
+                "Inventaris & Stok agar tercatat di riwayat mutasi."
+            )
+            stok_note.setObjectName("MutedLabel")
+            stok_note.setWordWrap(True)
+            form.addRow("", stok_note)
+        form.addRow("Stok Minimum Alert:", self.stok_min_spin)
+        form.addRow("", self.is_active_checkbox)
+
+        main_layout.addWidget(info_group)
+
+        # === Harga Grosir / Bertingkat ===
+        tier_group = QGroupBox("Harga Grosir / Bertingkat (Opsional)")
+        tier_layout = QVBoxLayout(tier_group)
+        tier_layout.setSpacing(8)
+
+        tier_hint = QLabel(
+            "Tambahkan tingkatan harga berdasarkan minimal jumlah beli "
+            "(contoh: min qty 10 → Rp 2.700, min qty 24 → Rp 2.500)."
+        )
+        tier_hint.setObjectName("MutedLabel")
+        tier_hint.setWordWrap(True)
+        tier_layout.addWidget(tier_hint)
+
+        tier_actions = QHBoxLayout()
+        self.add_tier_btn = QPushButton("+ Tambah Tier Grosir")
+        self.add_tier_btn.clicked.connect(lambda: self._add_tier_row())
+        self.remove_tier_btn = QPushButton("Hapus Tier Terpilih")
+        self.remove_tier_btn.setObjectName("DangerButton")
+        self.remove_tier_btn.clicked.connect(self._remove_selected_tier)
+        tier_actions.addWidget(self.add_tier_btn)
+        tier_actions.addWidget(self.remove_tier_btn)
+        tier_actions.addStretch(1)
+        tier_layout.addLayout(tier_actions)
+
+        self.tiers_table = QTableWidget(0, 2)
+        self.tiers_table.setHorizontalHeaderLabels(["Min Qty (≥)", "Harga Satuan Grosir (Rp)"])
+        self.tiers_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        self.tiers_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        self.tiers_table.verticalHeader().setVisible(False)
+        self.tiers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tiers_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tiers_table.setMinimumHeight(130)
+        tier_layout.addWidget(self.tiers_table)
+
+        main_layout.addWidget(tier_group, 1)
+
+        # === Tombol Aksi Dialog ===
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("Simpan Produk")
+        self.save_btn.setObjectName("PrimaryButton")
+        self.save_btn.setMinimumWidth(140)
+        self.save_btn.clicked.connect(self._handle_save)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.save_btn)
+        main_layout.addLayout(btn_row)
+
+    def _load_categories(self, select_category_id: Optional[int] = None) -> None:
+        current_selection = (
+            select_category_id
+            if select_category_id is not None
+            else self.category_combo.currentData()
+        )
+        self.category_combo.clear()
+        self.category_combo.addItem("— Tanpa Kategori —", None)
+        for cat in product_repo.list_categories():
+            self.category_combo.addItem(cat["nama_kategori"], cat["id"])
+
+        if current_selection is not None:
+            idx = self.category_combo.findData(current_selection)
+            if idx >= 0:
+                self.category_combo.setCurrentIndex(idx)
+
+    def _handle_add_category(self) -> None:
+        nama, ok = QInputDialog.getText(
+            self,
+            "Tambah Kategori Baru",
+            "Nama kategori:",
+        )
+        if not ok or not nama.strip():
+            return
+        try:
+            created = product_repo.create_category(nama.strip())
+        except sqlite3.IntegrityError:
+            QMessageBox.warning(self, "Duplikat", "Nama kategori tersebut sudah ada.")
+            return
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validasi", str(exc))
+            return
+        self._load_categories(select_category_id=created["id"])
+
+    def _on_curah_toggled(self, checked: bool) -> None:
+        decimals = 3 if checked else 0
+        step = 0.25 if checked else 1.0
+        self.stok_spin.setDecimals(decimals)
+        self.stok_spin.setSingleStep(step)
+        self.stok_min_spin.setDecimals(decimals)
+        self.stok_min_spin.setSingleStep(step)
+
+        for row in range(self.tiers_table.rowCount()):
+            qty_widget = self.tiers_table.cellWidget(row, 0)
+            if isinstance(qty_widget, QDoubleSpinBox):
+                qty_widget.setDecimals(decimals)
+                qty_widget.setSingleStep(step)
+
+    def _add_tier_row(
+        self,
+        min_qty: float = 10.0,
+        harga_satuan: Optional[float] = None,
+    ) -> None:
+        row = self.tiers_table.rowCount()
+        self.tiers_table.insertRow(row)
+
+        is_curah = self.is_curah_checkbox.isChecked()
+        qty_spin = QDoubleSpinBox()
+        qty_spin.setRange(0.01 if is_curah else 1.0, 1_000_000.0)
+        qty_spin.setDecimals(3 if is_curah else 0)
+        qty_spin.setSingleStep(0.5 if is_curah else 1.0)
+        qty_spin.setValue(float(min_qty))
+
+        price_spin = QDoubleSpinBox()
+        price_spin.setRange(0.0, 100_000_000.0)
+        price_spin.setDecimals(0)
+        price_spin.setSingleStep(100.0)
+        price_spin.setPrefix("Rp ")
+        price_spin.setGroupSeparatorShown(True)
+        default_price = (
+            float(harga_satuan)
+            if harga_satuan is not None
+            else self.harga_jual_spin.value()
+        )
+        price_spin.setValue(default_price)
+
+        self.tiers_table.setCellWidget(row, 0, qty_spin)
+        self.tiers_table.setCellWidget(row, 1, price_spin)
+        self.tiers_table.setRowHeight(row, 38)
+
+    def _remove_selected_tier(self) -> None:
+        row = self.tiers_table.currentRow()
+        if row >= 0:
+            self.tiers_table.removeRow(row)
+
+    def _populate_fields(self) -> None:
+        assert self.product is not None
+        self.barcode_input.setText(self.product.get("barcode") or "")
+        self.nama_input.setText(self.product.get("nama") or "")
+
+        cat_id = self.product.get("category_id")
+        if cat_id is not None:
+            idx = self.category_combo.findData(cat_id)
+            if idx >= 0:
+                self.category_combo.setCurrentIndex(idx)
+
+        satuan = self.product.get("satuan") or "pcs"
+        idx_sat = self.satuan_combo.findText(satuan)
+        if idx_sat >= 0:
+            self.satuan_combo.setCurrentIndex(idx_sat)
+        else:
+            self.satuan_combo.setEditText(satuan)
+
+        is_curah = bool(self.product.get("is_curah", 0))
+        self.is_curah_checkbox.setChecked(is_curah)
+        self._on_curah_toggled(is_curah)
+
+        self.harga_beli_spin.setValue(float(self.product.get("harga_beli", 0.0)))
+        self.harga_jual_spin.setValue(float(self.product.get("harga_jual", 0.0)))
+        self.stok_spin.setValue(float(self.product.get("stok", 0.0)))
+        self.stok_min_spin.setValue(float(self.product.get("stok_minimum", 5.0)))
+        self.is_active_checkbox.setChecked(bool(self.product.get("is_active", 1)))
+
+        tiers = product_repo.get_product_tiers(int(self.product["id"]))
+        for tier in tiers:
+            self._add_tier_row(
+                min_qty=float(tier["min_qty"]),
+                harga_satuan=float(tier["harga_satuan"]),
+            )
+
+    def _collect_tiers(self) -> list[tuple[float, float]]:
+        tiers: list[tuple[float, float]] = []
+        seen_qty: set[float] = set()
+        for row in range(self.tiers_table.rowCount()):
+            qty_widget = self.tiers_table.cellWidget(row, 0)
+            price_widget = self.tiers_table.cellWidget(row, 1)
+            if not isinstance(qty_widget, QDoubleSpinBox) or not isinstance(
+                price_widget, QDoubleSpinBox
+            ):
+                continue
+            min_qty = float(qty_widget.value())
+            harga_satuan = float(price_widget.value())
+            if min_qty <= 0:
+                raise ValueError(f"Baris tier #{row + 1}: Min Qty harus lebih besar dari 0.")
+            if min_qty in seen_qty:
+                raise ValueError(
+                    f"Terdapat duplikat Min Qty ({min_qty}) pada daftar harga grosir."
+                )
+            seen_qty.add(min_qty)
+            tiers.append((min_qty, harga_satuan))
+        return tiers
+
+    def _handle_save(self) -> None:
+        nama = self.nama_input.text().strip()
+        satuan = self.satuan_combo.currentText().strip()
+        if not nama:
+            QMessageBox.warning(self, "Validasi", "Nama produk wajib diisi.")
+            self.nama_input.setFocus()
+            return
+        if not satuan:
+            QMessageBox.warning(self, "Validasi", "Satuan produk wajib diisi.")
+            self.satuan_combo.setFocus()
+            return
+
+        try:
+            tiers = self._collect_tiers()
+            barcode = self.barcode_input.text().strip() or None
+            category_id = self.category_combo.currentData()
+            is_curah = 1 if self.is_curah_checkbox.isChecked() else 0
+            harga_beli = float(self.harga_beli_spin.value())
+            harga_jual = float(self.harga_jual_spin.value())
+            stok_min = float(self.stok_min_spin.value())
+            is_active = 1 if self.is_active_checkbox.isChecked() else 0
+
+            if self.is_edit and self.product is not None:
+                saved = product_repo.update_product(
+                    int(self.product["id"]),
+                    barcode=barcode,
+                    nama=nama,
+                    category_id=category_id,
+                    satuan=satuan,
+                    is_curah=is_curah,
+                    harga_beli=harga_beli,
+                    harga_jual=harga_jual,
+                    stok_minimum=stok_min,
+                    is_active=is_active,
+                )
+            else:
+                saved = product_repo.create_product(
+                    nama=nama,
+                    barcode=barcode,
+                    category_id=category_id,
+                    satuan=satuan,
+                    is_curah=is_curah,
+                    harga_beli=harga_beli,
+                    harga_jual=harga_jual,
+                    stok=float(self.stok_spin.value()),
+                    stok_minimum=stok_min,
+                    is_active=is_active,
+                )
+
+            product_repo.set_product_tiers(int(saved["id"]), tiers)
+        except sqlite3.IntegrityError:
+            QMessageBox.warning(
+                self,
+                "Barcode Duplikat",
+                "Barcode / SKU tersebut sudah digunakan oleh produk lain.",
+            )
+            self.barcode_input.setFocus()
+            return
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validasi", str(exc))
+            return
+        except Exception as exc:  # pragma: no cover
+            QMessageBox.critical(self, "Kesalahan Database", str(exc))
+            return
+
+        self.accept()
+
+
+class ImportExcelDialog(QDialog):
+    """Dialog Import Data Barang dari Excel (.xlsx) / CSV dengan pratinjau langsung."""
+
+    def __init__(self, current_user: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.current_user = current_user
+        self._selected_file: Optional[Path] = None
+        self.import_summary: Optional[dict] = None
+
+        self.setWindowTitle("Import Data Barang dari Excel (.xlsx) / CSV")
+        self.setMinimumSize(820, 520)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "Pilih file Excel (.xlsx) atau CSV hasil ekspor dari aplikasi toko lain "
+            "(SID Retail, iPOS, Kasir Pintar, atau Excel manual). Nama kolom umum "
+            "seperti barcode/kode, nama_barang, hpp, harga_jual, stok, dan grosir otomatis dikenali."
+        )
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        file_row = QHBoxLayout()
+        self.file_input = QLineEdit()
+        self.file_input.setReadOnly(True)
+        self.file_input.setPlaceholderText("Belum ada file dipilih...")
+
+        self.browse_btn = QPushButton("Pilih File Excel / CSV...")
+        self.browse_btn.setObjectName("PrimaryButton")
+        self.browse_btn.clicked.connect(self._browse_file)
+
+        self.template_btn = QPushButton("Unduh Template .xlsx")
+        self.template_btn.clicked.connect(self._save_template)
+
+        file_row.addWidget(self.file_input, 1)
+        file_row.addWidget(self.browse_btn)
+        file_row.addWidget(self.template_btn)
+        layout.addLayout(file_row)
+
+        opt_row = QHBoxLayout()
+        opt_row.addWidget(QLabel("Jika barcode / nama produk sudah ada:"))
+        self.dup_combo = QComboBox()
+        self.dup_combo.addItem("Perbarui data, harga, & stok (Update)", "update")
+        self.dup_combo.addItem("Lewati barang yang sudah ada (Skip)", "skip")
+        opt_row.addWidget(self.dup_combo)
+        opt_row.addStretch(1)
+        layout.addLayout(opt_row)
+
+        self.status_label = QLabel("Pilih file untuk melihat pratinjau isi data.")
+        self.status_label.setObjectName("MutedLabel")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.preview_table = QTableWidget(0, 9)
+        self.preview_table.setHorizontalHeaderLabels(
+            [
+                "Baris",
+                "Barcode",
+                "Nama Barang",
+                "Kategori",
+                "Satuan",
+                "Curah",
+                "HPP",
+                "Harga Jual",
+                "Stok / Grosir",
+            ]
+        )
+        self.preview_table.setShowGrid(True)
+        self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.verticalHeader().setVisible(False)
+        self.preview_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.Stretch
+        )
+        for col in (0, 1, 3, 4, 5, 6, 7, 8):
+            self.preview_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        layout.addWidget(self.preview_table, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.clicked.connect(self.reject)
+
+        self.import_btn = QPushButton("Mulai Import ke Database")
+        self.import_btn.setObjectName("SuccessButton")
+        self.import_btn.setEnabled(False)
+        self.import_btn.clicked.connect(self._execute_import)
+
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.import_btn)
+        layout.addLayout(btn_row)
+
+    def _browse_file(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Pilih File Excel / CSV Produk",
+            str(Path.home()),
+            "Excel & CSV (*.xlsx *.csv);;Excel (*.xlsx);;CSV (*.csv);;All Files (*)",
+        )
+        if not file_path:
+            return
+        self.load_file_preview(file_path)
+
+    def load_file_preview(self, file_path: str | Path) -> None:
+        path = Path(file_path)
+        self._selected_file = path
+        self.file_input.setText(str(path))
+        try:
+            parsed = excel_import_service.parse_excel_or_csv(path)
+        except Exception as exc:
+            self.preview_table.setRowCount(0)
+            self.import_btn.setEnabled(False)
+            self.status_label.setText(f"Gagal membaca file: {exc}")
+            QMessageBox.warning(self, "Gagal Membaca File", str(exc))
+            return
+
+        rows = parsed["rows"]
+        errors = parsed["errors"]
+        cols = ", ".join(parsed["detected_columns"])
+        self.status_label.setText(
+            f"Terdeteksi {len(rows)} baris valid, {len(errors)} baris bermasalah. "
+            f"Kolom terbaca: {cols}."
+        )
+
+        preview_rows = rows[:25]
+        self.preview_table.setRowCount(len(preview_rows))
+        for idx, item in enumerate(preview_rows):
+            tier_text = (
+                " | ".join(
+                    f"≥{format_qty(mq, item['is_curah'])}:{format_rupiah(hp)}"
+                    for mq, hp in item["tiers"]
+                )
+                if item["tiers"]
+                else "-"
+            )
+            stok_grosir = (
+                f"{format_qty(item['stok'], item['is_curah'])}"
+                + (f" ({tier_text})" if item["tiers"] else "")
+            )
+            values = [
+                str(item["row_number"]),
+                item["barcode"] or "-",
+                item["nama"],
+                item["kategori"] or "-",
+                item["satuan"],
+                "Curah" if item["is_curah"] else "Satuan",
+                format_rupiah(item["harga_beli"]),
+                format_rupiah(item["harga_jual"]),
+                stok_grosir,
+            ]
+            for col_idx, val in enumerate(values):
+                cell = QTableWidgetItem(val)
+                if col_idx in (6, 7):
+                    cell.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                elif col_idx in (0, 4, 5):
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.preview_table.setItem(idx, col_idx, cell)
+            self.preview_table.setRowHeight(idx, 30)
+
+        self.import_btn.setEnabled(len(rows) > 0)
+
+    def _save_template(self) -> None:
+        default_path = str(Path.home() / "template_import_produk.xlsx")
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Simpan Template Import Excel",
+            default_path,
+            "Excel Workbook (*.xlsx)",
+        )
+        if not dest:
+            return
+        try:
+            saved = excel_import_service.create_import_template(dest)
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal Membuat Template", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Template Tersimpan",
+            f"Template Excel berhasil disimpan ke:\n{saved}",
+        )
+
+    def _execute_import(self) -> None:
+        if self._selected_file is None:
+            return
+        on_dup = str(self.dup_combo.currentData())
+        try:
+            summary = excel_import_service.import_products_from_file(
+                self._selected_file,
+                user_id=int(self.current_user["id"]),
+                on_duplicate=on_dup,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Gagal", str(exc))
+            return
+
+        self.import_summary = summary
+        err_preview = ""
+        if summary["errors"]:
+            err_lines = [
+                f"- Baris {e['row']}: {e['message']}" for e in summary["errors"][:5]
+            ]
+            err_preview = "\n\nCatatan baris gagal:\n" + "\n".join(err_lines)
+
+        QMessageBox.information(
+            self,
+            "Import Selesai",
+            (
+                f"Total baris diproses: {summary['total_rows']}\n"
+                f"Produk baru ditambahkan: {summary['inserted']}\n"
+                f"Produk lama diperbarui: {summary['updated']}\n"
+                f"Duplikat dilewati: {summary['skipped']}\n"
+                f"Baris gagal: {len(summary['errors'])}"
+                f"{err_preview}"
+            ),
+        )
+        self.accept()
+
+
+class ProductsView(QWidget):
+    """Halaman Master Produk: pencarian, filter kategori, indikator stok, & CRUD + tiers."""
+
+    products_changed = Signal()
+
+    COL_BARCODE = 0
+    COL_NAMA = 1
+    COL_KATEGORI = 2
+    COL_SATUAN = 3
+    COL_CURAH = 4
+    COL_HPP = 5
+    COL_HARGA_JUAL = 6
+    COL_GROSIR = 7
+    COL_STOK = 8
+    COL_STOK_MIN = 9
+    COL_STATUS = 10
+
+    def __init__(self, current_user: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.current_user = current_user
+        self.is_admin = current_user.get("role") == "admin"
+        self._products_by_row: list[dict] = []
+        self._build_ui()
+        self.refresh_data()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        # === Header ===
+        header_row = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title = QLabel("Master Produk & Harga Grosir")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel(
+            "Kelola data barang, harga beli (HPP), harga jual, harga grosir bertingkat, barang curah, & import Excel."
+            if self.is_admin
+            else "Daftar produk, barcode, stok tersedia, dan harga jual/grosir (mode lihat kasir)."
+        )
+        subtitle.setObjectName("MutedLabel")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header_row.addLayout(title_box, 1)
+
+        self.add_btn = QPushButton("+ Tambah Produk")
+        self.add_btn.setObjectName("PrimaryButton")
+        self.add_btn.clicked.connect(self._open_add_dialog)
+
+        self.edit_btn = QPushButton("Edit Produk / Grosir")
+        self.edit_btn.clicked.connect(self._open_edit_dialog)
+
+        self.import_excel_btn = QPushButton("Import Excel / CSV")
+        self.import_excel_btn.setObjectName("SuccessButton")
+        self.import_excel_btn.clicked.connect(self._open_import_dialog)
+
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.clicked.connect(self.refresh_data)
+
+        if self.is_admin:
+            header_row.addWidget(self.add_btn)
+            header_row.addWidget(self.edit_btn)
+            header_row.addWidget(self.import_excel_btn)
+        header_row.addWidget(self.refresh_btn)
+        layout.addLayout(header_row)
+
+        # === Banner Alert Stok Menipis ===
+        self.low_stock_banner = QLabel("")
+        self.low_stock_banner.setObjectName("LowStockBanner")
+        self.low_stock_banner.setWordWrap(True)
+        self.low_stock_banner.setVisible(False)
+        layout.addWidget(self.low_stock_banner)
+
+        # === Bar Pencarian & Filter ===
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Cari nama produk atau scan barcode...")
+        self.search_input.textChanged.connect(self._load_table)
+
+        self.category_filter = QComboBox()
+        self.category_filter.setMinimumWidth(180)
+        self.category_filter.currentIndexChanged.connect(self._load_table)
+
+        self.low_stock_only_cb = QCheckBox("Hanya Stok Menipis")
+        self.low_stock_only_cb.toggled.connect(self._load_table)
+
+        self.show_inactive_cb = QCheckBox("Tampilkan Nonaktif")
+        self.show_inactive_cb.toggled.connect(self._load_table)
+        self.show_inactive_cb.setVisible(self.is_admin)
+
+        filter_row.addWidget(self.search_input, 2)
+        filter_row.addWidget(QLabel("Kategori:"))
+        filter_row.addWidget(self.category_filter)
+        filter_row.addWidget(self.low_stock_only_cb)
+        filter_row.addWidget(self.show_inactive_cb)
+        layout.addLayout(filter_row)
+
+        # === Tabel Produk ===
+        self.table = QTableWidget(0, 11)
+        self.table.setHorizontalHeaderLabels(
+            [
+                "Barcode",
+                "Nama Produk",
+                "Kategori",
+                "Satuan",
+                "Tipe",
+                "HPP (Beli)",
+                "Harga Jual",
+                "Harga Grosir (Tiers)",
+                "Stok",
+                "Min",
+                "Status",
+            ]
+        )
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(False)
+        self.table.horizontalHeader().setSectionResizeMode(
+            self.COL_NAMA, QHeaderView.ResizeMode.Stretch
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            self.COL_GROSIR, QHeaderView.ResizeMode.Stretch
+        )
+        for col in (
+            self.COL_BARCODE,
+            self.COL_KATEGORI,
+            self.COL_SATUAN,
+            self.COL_CURAH,
+            self.COL_HPP,
+            self.COL_HARGA_JUAL,
+            self.COL_STOK,
+            self.COL_STOK_MIN,
+            self.COL_STATUS,
+        ):
+            self.table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+
+        if not self.is_admin:
+            self.table.setColumnHidden(self.COL_HPP, True)
+        else:
+            self.table.doubleClicked.connect(self._open_edit_dialog)
+
+        layout.addWidget(self.table, 1)
+
+        # === Ringkasan Bawah ===
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("MutedLabel")
+        layout.addWidget(self.summary_label)
+
+    def refresh_data(self) -> None:
+        """Memuat ulang daftar kategori, alert stok menipis, dan tabel produk."""
+        selected_cat = self.category_filter.currentData()
+        self.category_filter.blockSignals(True)
+        self.category_filter.clear()
+        self.category_filter.addItem("Semua Kategori", None)
+        for cat in product_repo.list_categories():
+            self.category_filter.addItem(cat["nama_kategori"], cat["id"])
+        if selected_cat is not None:
+            idx = self.category_filter.findData(selected_cat)
+            if idx >= 0:
+                self.category_filter.setCurrentIndex(idx)
+        self.category_filter.blockSignals(False)
+
+        self._refresh_low_stock_banner()
+        self._load_table()
+
+    def _refresh_low_stock_banner(self) -> None:
+        low_products = product_repo.get_low_stock_products()
+        if not low_products:
+            self.low_stock_banner.setVisible(False)
+            return
+
+        out_count = sum(1 for p in low_products if float(p["stok"]) <= 0)
+        sample_names = ", ".join(p["nama"] for p in low_products[:4])
+        extra = f", +{len(low_products) - 4} lainnya" if len(low_products) > 4 else ""
+
+        if out_count > 0:
+            self.low_stock_banner.setObjectName("CriticalStockBanner")
+            msg = (
+                f"PERHATIAN STOK: {len(low_products)} produk stok menipis "
+                f"({out_count} habis): {sample_names}{extra}."
+            )
+        else:
+            self.low_stock_banner.setObjectName("LowStockBanner")
+            msg = (
+                f"Peringatan Stok Menipis ({len(low_products)} produk): "
+                f"{sample_names}{extra}."
+            )
+
+        self.low_stock_banner.setText(msg)
+        self.low_stock_banner.style().unpolish(self.low_stock_banner)
+        self.low_stock_banner.style().polish(self.low_stock_banner)
+        self.low_stock_banner.setVisible(True)
+
+    def _format_tiers_summary(self, product_id: int, is_curah: int) -> str:
+        tiers = product_repo.get_product_tiers(product_id)
+        if not tiers:
+            return "-"
+        return " | ".join(
+            f"≥{format_qty(t['min_qty'], is_curah)}: {format_rupiah(t['harga_satuan'])}"
+            for t in tiers
+        )
+
+    def _load_table(self) -> None:
+        keyword = self.search_input.text().strip().lower()
+        selected_cat = self.category_filter.currentData()
+        active_only = not (self.is_admin and self.show_inactive_cb.isChecked())
+        low_only = self.low_stock_only_cb.isChecked()
+
+        products = product_repo.list_products(
+            category_id=selected_cat,
+            active_only=active_only,
+        )
+
+        filtered: list[dict] = []
+        for prod in products:
+            if keyword:
+                nama_match = keyword in (prod.get("nama") or "").lower()
+                barcode_match = keyword in (prod.get("barcode") or "").lower()
+                if not (nama_match or barcode_match):
+                    continue
+            if low_only and float(prod["stok"]) > float(prod["stok_minimum"]):
+                continue
+            filtered.append(prod)
+
+        self._products_by_row = filtered
+        self.table.setRowCount(len(filtered))
+
+        bold_font = QFont()
+        bold_font.setBold(True)
+
+        for row_idx, prod in enumerate(filtered):
+            is_curah = int(prod["is_curah"])
+            is_active = int(prod["is_active"]) == 1
+            stok = float(prod["stok"])
+            stok_min = float(prod["stok_minimum"])
+            tiers_text = self._format_tiers_summary(int(prod["id"]), is_curah)
+
+            if not is_active:
+                status_text = "Nonaktif"
+            elif stok <= 0:
+                status_text = "HABIS"
+            elif stok <= stok_min:
+                status_text = "MENIPIS"
+            else:
+                status_text = "Aman"
+
+            values = [
+                prod.get("barcode") or "-",
+                prod["nama"],
+                prod.get("nama_kategori") or "-",
+                prod["satuan"],
+                "Curah" if is_curah else "Satuan",
+                format_rupiah(prod["harga_beli"]),
+                format_rupiah(prod["harga_jual"]),
+                tiers_text,
+                format_qty(stok, is_curah),
+                format_qty(stok_min, is_curah),
+                status_text,
+            ]
+
+            row_bg: Optional[QColor] = None
+            row_fg: Optional[QColor] = None
+            if not is_active:
+                row_bg = QColor(COLOR_INACTIVE_BG)
+                row_fg = QColor(COLOR_INACTIVE_FG)
+            elif stok <= 0:
+                row_bg = QColor(COLOR_STOCK_OUT_BG)
+                row_fg = QColor(COLOR_STOCK_OUT_FG)
+            elif stok <= stok_min:
+                row_bg = QColor(COLOR_STOCK_LOW_BG)
+                row_fg = QColor(COLOR_STOCK_LOW_FG)
+
+            for col_idx, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if col_idx in (
+                    self.COL_HPP,
+                    self.COL_HARGA_JUAL,
+                    self.COL_STOK,
+                    self.COL_STOK_MIN,
+                ):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                elif col_idx in (self.COL_SATUAN, self.COL_CURAH, self.COL_STATUS):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                if col_idx in (self.COL_STOK, self.COL_STATUS) and stok <= stok_min and is_active:
+                    item.setFont(bold_font)
+
+                if row_bg is not None:
+                    item.setBackground(row_bg)
+                if row_fg is not None:
+                    item.setForeground(row_fg)
+
+                self.table.setItem(row_idx, col_idx, item)
+            self.table.setRowHeight(row_idx, 34)
+
+        self.summary_label.setText(f"Menampilkan {len(filtered)} produk.")
+
+    def _get_selected_product(self) -> Optional[dict]:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._products_by_row):
+            return self._products_by_row[row]
+        return None
+
+    def _open_add_dialog(self) -> None:
+        if not self.is_admin:
+            return
+        dialog = ProductDialog(product=None, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_data()
+            self.products_changed.emit()
+
+    def _open_edit_dialog(self) -> None:
+        if not self.is_admin:
+            return
+        selected = self._get_selected_product()
+        if selected is None:
+            QMessageBox.information(
+                self,
+                "Pilih Produk",
+                "Pilih salah satu produk pada tabel terlebih dahulu untuk diedit.",
+            )
+            return
+        fresh = product_repo.get_product(int(selected["id"]))
+        if fresh is None:
+            self.refresh_data()
+            return
+        dialog = ProductDialog(product=fresh, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_data()
+            self.products_changed.emit()
+
+    def _open_import_dialog(self) -> None:
+        if not self.is_admin:
+            return
+        dialog = ImportExcelDialog(current_user=self.current_user, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_data()
+            self.products_changed.emit()

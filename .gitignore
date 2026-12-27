@@ -1,0 +1,25 @@
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Runtime local SQLite databases, simulated receipts, & generated audio
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/receipts/
+data/sounds/
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

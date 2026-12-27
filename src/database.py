@@ -1,0 +1,438 @@
+"""Modul fondasi database SQLite untuk Aplikasi Kasir & Inventaris Minimarket.
+
+Hanya menggunakan library bawaan Python agar kompatibel di lingkungan Android/Python
+murni (Fase 1) maupun desktop Windows (Fase 2–5).
+"""
+
+from contextlib import closing
+import hashlib
+import hmac
+import os
+from pathlib import Path
+import sqlite3
+from typing import Optional, Union
+
+BASE_DIR: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = BASE_DIR / "data"
+DB_PATH: Path = DATA_DIR / "supermarket.db"
+
+PBKDF2_ALGORITHM: str = "sha256"
+PBKDF2_ITERATIONS: int = 100_000
+SALT_LENGTH: int = 16
+HASH_SCHEME: str = "pbkdf2_sha256"
+
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nama TEXT NOT NULL,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('admin', 'kasir')),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nama_kategori TEXT UNIQUE NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        barcode TEXT UNIQUE,
+        nama TEXT NOT NULL,
+        category_id INTEGER REFERENCES categories(id),
+        satuan TEXT NOT NULL DEFAULT 'pcs',
+        is_curah INTEGER NOT NULL DEFAULT 0 CHECK(is_curah IN (0, 1)),
+        harga_beli REAL NOT NULL DEFAULT 0,
+        harga_jual REAL NOT NULL DEFAULT 0,
+        stok REAL NOT NULL DEFAULT 0,
+        stok_minimum REAL NOT NULL DEFAULT 5,
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS product_tiers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        min_qty REAL NOT NULL,
+        harga_satuan REAL NOT NULL,
+        UNIQUE(product_id, min_qty)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS customers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nama TEXT NOT NULL,
+        no_hp TEXT,
+        alamat TEXT,
+        limit_utang REAL NOT NULL DEFAULT 0,
+        total_utang REAL NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nomor_struk TEXT UNIQUE NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        customer_id INTEGER REFERENCES customers(id),
+        subtotal REAL NOT NULL,
+        diskon REAL NOT NULL DEFAULT 0,
+        total_harga REAL NOT NULL,
+        bayar REAL NOT NULL DEFAULT 0,
+        kembalian REAL NOT NULL DEFAULT 0,
+        sisa_utang REAL NOT NULL DEFAULT 0,
+        metode_bayar TEXT NOT NULL CHECK(metode_bayar IN ('tunai', 'qris', 'bon')),
+        status_bayar TEXT NOT NULL CHECK(status_bayar IN ('lunas', 'sebagian', 'bon')),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS transaction_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        qty REAL NOT NULL,
+        harga_beli_saat_itu REAL NOT NULL,
+        harga_jual_saat_itu REAL NOT NULL,
+        subtotal REAL NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS debt_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER NOT NULL REFERENCES customers(id),
+        transaction_id INTEGER REFERENCES transactions(id),
+        jumlah_bayar REAL NOT NULL,
+        catatan TEXT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS stock_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        tipe TEXT NOT NULL CHECK(tipe IN ('masuk', 'keluar', 'opname', 'rusak')),
+        qty REAL NOT NULL,
+        keterangan TEXT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_products_nama ON products(nama);",
+    "CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id);",
+    "CREATE INDEX IF NOT EXISTS idx_product_tiers_product_id ON product_tiers(product_id);",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_customer_id ON transactions(customer_id);",
+    "CREATE INDEX IF NOT EXISTS idx_transaction_items_transaction_id ON transaction_items(transaction_id);",
+    "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer_id ON debt_payments(customer_id);",
+    "CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id);",
+)
+
+
+def get_connection(db_path: Optional[Union[str, Path]] = None) -> sqlite3.Connection:
+    """Membuka koneksi SQLite dengan row_factory sqlite3.Row dan foreign_keys aktif."""
+    target: Union[str, Path] = DB_PATH if db_path is None else db_path
+    if str(target) != ":memory:":
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(target)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def hash_password(plain_password: str) -> str:
+    """Menghasilkan hash password menggunakan PBKDF2-HMAC-SHA256 (100.000 iterasi)."""
+    if not isinstance(plain_password, str):
+        raise TypeError("Password harus berupa string.")
+    if not plain_password:
+        raise ValueError("Password tidak boleh kosong.")
+
+    salt = os.urandom(SALT_LENGTH)
+    derived_key = hashlib.pbkdf2_hmac(
+        PBKDF2_ALGORITHM,
+        plain_password.encode("utf-8"),
+        salt,
+        PBKDF2_ITERATIONS,
+    )
+    return f"{HASH_SCHEME}${PBKDF2_ITERATIONS}${salt.hex()}${derived_key.hex()}"
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Memverifikasi password plaintext terhadap hash PBKDF2 dengan perbandingan waktu-konstan."""
+    if not isinstance(plain_password, str) or not isinstance(password_hash, str) or not password_hash:
+        return False
+
+    parts = password_hash.split("$")
+    if len(parts) != 4:
+        return False
+
+    scheme, iter_str, salt_hex, dk_hex = parts
+    if scheme != HASH_SCHEME:
+        return False
+
+    try:
+        iterations = int(iter_str)
+        if iterations <= 0:
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected_dk = bytes.fromhex(dk_hex)
+    except ValueError:
+        return False
+
+    if not salt or not expected_dk:
+        return False
+
+    candidate_dk = hashlib.pbkdf2_hmac(
+        PBKDF2_ALGORITHM,
+        plain_password.encode("utf-8"),
+        salt,
+        iterations,
+    )
+    return hmac.compare_digest(candidate_dk, expected_dk)
+
+
+def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
+    """Membuat seluruh 9 tabel skema database dan indeks pendukung secara idempoten."""
+    with closing(get_connection(db_path)) as conn:
+        with conn:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+
+
+def seed_data(db_path: Optional[Union[str, Path]] = None) -> None:
+    """Mengisi data awal (dummy) secara idempoten untuk pengujian lokal & demo."""
+    default_users = (
+        ("Pemilik Toko", "admin", "admin123", "admin"),
+        ("Kasir 1", "kasir1", "kasir123", "kasir"),
+    )
+    default_categories = (
+        "Makanan & Minuman",
+        "Sembako & Curah",
+        "Kebutuhan Rumah Tangga",
+        "Rokok & Camilan",
+    )
+    default_products = (
+        {
+            "barcode": "8998866200011",
+            "nama": "Mie Instan Goreng",
+            "kategori": "Makanan & Minuman",
+            "satuan": "pcs",
+            "is_curah": 0,
+            "harga_beli": 2300.0,
+            "harga_jual": 3000.0,
+            "stok": 120.0,
+            "stok_minimum": 20.0,
+            "tiers": ((10.0, 2700.0), (24.0, 2500.0)),
+        },
+        {
+            "barcode": "8992761111014",
+            "nama": "Air Mineral 600ml",
+            "kategori": "Makanan & Minuman",
+            "satuan": "pcs",
+            "is_curah": 0,
+            "harga_beli": 2200.0,
+            "harga_jual": 3500.0,
+            "stok": 96.0,
+            "stok_minimum": 24.0,
+            "tiers": ((12.0, 3200.0), (24.0, 3000.0)),
+        },
+        {
+            "barcode": "8999999001234",
+            "nama": "Sabun Mandi Batang 80g",
+            "kategori": "Kebutuhan Rumah Tangga",
+            "satuan": "pcs",
+            "is_curah": 0,
+            "harga_beli": 3500.0,
+            "harga_jual": 4500.0,
+            "stok": 4.0,
+            "stok_minimum": 10.0,
+            "tiers": (),
+        },
+        {
+            "barcode": "CURAH-BERAS01",
+            "nama": "Beras Premium Curah",
+            "kategori": "Sembako & Curah",
+            "satuan": "kg",
+            "is_curah": 1,
+            "harga_beli": 13000.0,
+            "harga_jual": 15000.0,
+            "stok": 50.5,
+            "stok_minimum": 10.0,
+            "tiers": ((5.0, 14500.0), (25.0, 14000.0)),
+        },
+        {
+            "barcode": "CURAH-GULA01",
+            "nama": "Gula Pasir Curah",
+            "kategori": "Sembako & Curah",
+            "satuan": "kg",
+            "is_curah": 1,
+            "harga_beli": 15500.0,
+            "harga_jual": 17500.0,
+            "stok": 25.25,
+            "stok_minimum": 5.0,
+            "tiers": (),
+        },
+        {
+            "barcode": "CURAH-MINYAK01",
+            "nama": "Minyak Goreng Curah",
+            "kategori": "Sembako & Curah",
+            "satuan": "liter",
+            "is_curah": 1,
+            "harga_beli": 14000.0,
+            "harga_jual": 16000.0,
+            "stok": 30.75,
+            "stok_minimum": 5.0,
+            "tiers": (),
+        },
+    )
+    default_customers = (
+        ("Pelanggan Umum", "-", "-", 0.0, 0.0),
+        ("Warung Bu Siti", "081234567890", "Jl. Melati No. 12", 500000.0, 0.0),
+        ("Pak Budi (Langganan)", "081398765432", "Jl. Kenanga No. 5", 200000.0, 0.0),
+    )
+
+    with closing(get_connection(db_path)) as conn:
+        with conn:
+            for nama, username, plain_password, role in default_users:
+                existing_user = conn.execute(
+                    "SELECT id FROM users WHERE username = ?;",
+                    (username,),
+                ).fetchone()
+                if existing_user is None:
+                    conn.execute(
+                        """
+                        INSERT INTO users (nama, username, password_hash, role)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        (nama, username, hash_password(plain_password), role),
+                    )
+
+            admin_row = conn.execute(
+                "SELECT id FROM users WHERE username = ?;",
+                ("admin",),
+            ).fetchone()
+            admin_id: int = int(admin_row["id"])
+
+            for nama_kategori in default_categories:
+                conn.execute(
+                    "INSERT OR IGNORE INTO categories (nama_kategori) VALUES (?);",
+                    (nama_kategori,),
+                )
+
+            category_rows = conn.execute("SELECT id, nama_kategori FROM categories;").fetchall()
+            category_map = {row["nama_kategori"]: int(row["id"]) for row in category_rows}
+
+            for product in default_products:
+                existing_product = conn.execute(
+                    "SELECT id FROM products WHERE barcode = ?;",
+                    (product["barcode"],),
+                ).fetchone()
+                if existing_product is None:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO products (
+                            barcode, nama, category_id, satuan, is_curah,
+                            harga_beli, harga_jual, stok, stok_minimum
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            product["barcode"],
+                            product["nama"],
+                            category_map[product["kategori"]],
+                            product["satuan"],
+                            product["is_curah"],
+                            product["harga_beli"],
+                            product["harga_jual"],
+                            product["stok"],
+                            product["stok_minimum"],
+                        ),
+                    )
+                    product_id = int(cursor.lastrowid)
+                    conn.execute(
+                        """
+                        INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id)
+                        VALUES (?, 'masuk', ?, 'Stok awal seed', ?);
+                        """,
+                        (product_id, product["stok"], admin_id),
+                    )
+                else:
+                    product_id = int(existing_product["id"])
+
+                for min_qty, harga_satuan in product["tiers"]:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO product_tiers (product_id, min_qty, harga_satuan)
+                        VALUES (?, ?, ?);
+                        """,
+                        (product_id, min_qty, harga_satuan),
+                    )
+
+            for nama, no_hp, alamat, limit_utang, total_utang in default_customers:
+                existing_customer = conn.execute(
+                    "SELECT id FROM customers WHERE nama = ?;",
+                    (nama,),
+                ).fetchone()
+                if existing_customer is None:
+                    conn.execute(
+                        """
+                        INSERT INTO customers (nama, no_hp, alamat, limit_utang, total_utang)
+                        VALUES (?, ?, ?, ?, ?);
+                        """,
+                        (nama, no_hp, alamat, limit_utang, total_utang),
+                    )
+
+
+def backup_database(
+    destination_path: Union[str, Path],
+    source_path: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Menyalin database SQLite secara aman menggunakan SQLite Backup API.
+
+    Args:
+        destination_path: Lokasi file tujuan backup (mis. ``backup_supermarket_YYYYMMDD_HHMM.db``).
+        source_path: Lokasi database sumber (default ``DB_PATH``).
+
+    Returns:
+        Objek ``Path`` file backup yang berhasil dibuat.
+    """
+    src_path = Path(DB_PATH if source_path is None else source_path)
+    if not src_path.exists():
+        raise FileNotFoundError(f"Database sumber tidak ditemukan: {src_path}")
+
+    dest_path = Path(destination_path)
+    if src_path.resolve() == dest_path.resolve():
+        raise ValueError("Lokasi tujuan backup tidak boleh sama dengan database aktif.")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(src_path)) as src_conn:
+        with closing(sqlite3.connect(dest_path)) as dest_conn:
+            src_conn.backup(dest_conn)
+    return dest_path
+
+
+if __name__ == "__main__":
+    init_db()
+    seed_data()
+    with closing(get_connection()) as conn:
+        table_rows = conn.execute(
+            """
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+            ORDER BY name;
+            """
+        ).fetchall()
+        table_names = [row["name"] for row in table_rows]
+        print(f"Database siap: {DB_PATH}")
+        print(f"Jumlah tabel: {len(table_names)} ({', '.join(table_names)})")
+        print("Ringkasan jumlah baris:")
+        for table_name in table_names:
+            count = conn.execute(f'SELECT COUNT(*) AS cnt FROM "{table_name}";').fetchone()["cnt"]
+            print(f"  - {table_name}: {count}")
