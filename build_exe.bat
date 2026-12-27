@@ -24,7 +24,7 @@ if errorlevel 1 (
 echo.
 
 echo [2/3] Mem-build KasirMinimarket.exe ^(termasuk PySide6, python-escpos, pyusb, openpyxl^)...
-".venv\Scripts\pyinstaller.exe" --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-data escpos src\main.py
+".venv\Scripts\pyinstaller.exe" --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-all openpyxl --collect-all escpos --collect-all usb src\main.py
 if errorlevel 1 (
     echo.
     echo [GAGAL] Proses build PyInstaller mengalami error.

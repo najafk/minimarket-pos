@@ -322,11 +322,16 @@ class DebtView(QWidget):
         self.edit_customer_btn = QPushButton("Edit Pelanggan")
         self.edit_customer_btn.clicked.connect(self._open_edit_customer)
 
+        self.delete_customer_btn = QPushButton("Hapus Pelanggan")
+        self.delete_customer_btn.setObjectName("DangerButton")
+        self.delete_customer_btn.clicked.connect(self._handle_delete_customer)
+
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.refresh_data)
 
         header_row.addWidget(self.add_customer_btn)
         header_row.addWidget(self.edit_customer_btn)
+        header_row.addWidget(self.delete_customer_btn)
         header_row.addWidget(self.refresh_btn)
         layout.addLayout(header_row)
 
@@ -605,7 +610,11 @@ class DebtView(QWidget):
         self.detail_tabs.setTabText(1, f"Riwayat Pembayaran ({len(payments)})")
         self.payments_table.setRowCount(len(payments))
         for idx, pay in enumerate(payments):
-            trx_ref = f"#{pay['transaction_id']}" if pay.get("transaction_id") else "Umum"
+            trx_ref = (
+                str(pay["nomor_struk"])
+                if pay.get("nomor_struk")
+                else (f"#{pay['transaction_id']}" if pay.get("transaction_id") else "Umum")
+            )
             values = [
                 pay["created_at"],
                 trx_ref,
@@ -629,6 +638,7 @@ class DebtView(QWidget):
         dialog = CustomerDialog(customer=None, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_data()
+            self.debt_changed.emit()
 
     def _open_edit_customer(self) -> None:
         cust = self._get_selected_customer()
@@ -646,6 +656,33 @@ class DebtView(QWidget):
         dialog = CustomerDialog(customer=fresh, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_data()
+            self.debt_changed.emit()
+
+    def _handle_delete_customer(self) -> None:
+        cust = self._get_selected_customer()
+        if cust is None:
+            QMessageBox.information(
+                self,
+                "Pilih Pelanggan",
+                "Pilih salah satu pelanggan terlebih dahulu untuk dihapus.",
+            )
+            return
+        reply = QMessageBox.question(
+            self,
+            "Hapus Pelanggan?",
+            f"Hapus pelanggan '{cust['nama']}' dari database?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            customer_repo.delete_customer(int(cust["id"]))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Tidak Dapat Menghapus", str(exc))
+            return
+        self.refresh_data()
+        self.debt_changed.emit()
 
     def _open_payment_dialog(self) -> None:
         cust = self._get_selected_customer()

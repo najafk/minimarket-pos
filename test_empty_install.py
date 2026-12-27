@@ -1,0 +1,214 @@
+"""Pengujian menyeluruh end-to-end dari database 100% kosong (simulasi install baru di Windows).
+
+Menguji:
+1. Instalasi baru 100% kosong (0 user, 0 kategori, 0 produk, 0 pelanggan, 0 transaksi).
+2. Pengaturan Awal (`SetupWizardDialog`) membuat akun Admin pertama & menyimpan `config.json`.
+3. Seluruh halaman (`HomeView`, `PosView`, `ProductsView`, `StockView`, `DebtView`,
+   `ReportsView`, `SettingsView`) terbuka aman tanpa crash saat database kosong.
+4. Tambah produk (satuan + grosir + curah) dengan pencatatan stok awal, hapus produk tak terpakai,
+   dan import CSV (termasuk banner judul di baris 1, angka curah `0.250`, dan encoding Windows-1252).
+5. Transaksi POS lengkap (Tunai dengan walk-in customer `None`, QRIS, dan Bon dengan pelanggan baru)
+   serta cicilan piutang, riwayat nota di `ReportsView`, dan pengelolaan akun Kasir di `SettingsView`.
+"""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from src import database
+from src.models import customer_repo, product_repo, report_repo, transaction_repo, user_repo
+from src.services import config_service, excel_import_service, printer_service
+from src.ui.main_window import MainWindow
+from src.ui.products_view import ProductDialog
+from src.ui.setup_dialog import SetupWizardDialog
+
+TEST_DIR = ROOT_DIR / "data" / "test_empty_install_env"
+TEST_DB = TEST_DIR / "supermarket.db"
+
+
+def _setup_clean_env() -> None:
+    if TEST_DIR.exists():
+        shutil.rmtree(TEST_DIR)
+    TEST_DIR.mkdir(parents=True, exist_ok=True)
+    database.DATA_DIR = TEST_DIR
+    database.DB_PATH = TEST_DB
+    database.init_db(TEST_DB)
+
+
+def run_tests() -> None:
+    _setup_clean_env()
+
+    # 1. Verifikasi fresh install 100% kosong
+    assert database.has_any_user(TEST_DB) is False, "DB baru seharusnya belum memiliki user"
+    assert product_repo.list_products(active_only=False, db_path=TEST_DB) == []
+    assert product_repo.list_categories(db_path=TEST_DB) == []
+    assert customer_repo.list_customers(db_path=TEST_DB) == []
+    print("[PASS] 1. Fresh install database 100% kosong (0 user, 0 produk, 0 kategori, 0 pelanggan)")
+
+    app = QApplication.instance() or QApplication([])
+
+    # Nonaktifkan popup QMessageBox blocking selama test otomatis
+    orig_info = QMessageBox.information
+    orig_warn = QMessageBox.warning
+    orig_crit = QMessageBox.critical
+    QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)  # type: ignore[assignment]
+    QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)  # type: ignore[assignment]
+    QMessageBox.critical = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)  # type: ignore[assignment]
+
+    try:
+        # 2. Setup Awal Toko & Admin Pertama
+        wizard = SetupWizardDialog()
+        wizard.store_name_input.setText("Toko Sumber Rejeki")
+        wizard.store_address_input.setText("Jl. Merdeka No. 10")
+        wizard.store_phone_input.setText("08123456789")
+        wizard.admin_name_input.setText("Budi Pemilik")
+        wizard.username_input.setText("admin")
+        wizard.password_input.setText("rahasia123")
+        wizard.confirm_password_input.setText("rahasia123")
+        wizard._handle_submit()
+
+        assert wizard.created_user is not None
+        assert wizard.created_user["username"] == "admin"
+        assert wizard.created_user["role"] == "admin"
+        assert database.has_any_user(TEST_DB) is True
+        cfg = config_service.load_config()
+        assert cfg["store_info"]["nama"] == "Toko Sumber Rejeki"
+        # Pastikan tidak ada dummy data yang ikut terisi
+        assert product_repo.list_products(active_only=False) == []
+        assert customer_repo.list_customers() == []
+        print("[PASS] 2. Setup Awal membuat Admin & menyimpan config.json tanpa data dummy")
+
+        # 3. Buka MainWindow di DB kosong & pindah ke semua tab
+        win = MainWindow(current_user=wizard.created_user, printer_config=cfg)
+        assert win.stack.currentWidget() is win.home_view, "Saat kosong default ke Beranda"
+        assert win.home_view.onboarding_banner.isVisible() or not win.home_view.onboarding_banner.isHidden()
+
+        for page_key in ("home", "pos", "products", "stock", "debt", "reports", "settings"):
+            win.switch_page(page_key)
+        assert win.pos_view.customer_combo.count() == 1
+        assert win.pos_view.customer_combo.currentData() is None
+        assert win.stock_view is not None and not win.stock_view.submit_btn.isEnabled()
+        print("[PASS] 3. Semua 7 halaman (termasuk Pengaturan) aman dibuka pada database 100% kosong")
+
+        # 4. Tambah produk via ProductDialog (dengan tier grosir & stok awal)
+        dlg = ProductDialog(product=None, current_user=wizard.created_user)
+        dlg.barcode_input.setText("8990001112223")
+        dlg.nama_input.setText("Mie Goreng Spesial")
+        dlg.harga_beli_spin.setValue(2400)
+        dlg.harga_jual_spin.setValue(3000)
+        dlg.stok_spin.setValue(50)
+        dlg.stok_min_spin.setValue(10)
+        dlg._add_tier_row(min_qty=10, harga_satuan=2700)
+        dlg._handle_save()
+
+        prods = product_repo.list_products(active_only=True)
+        assert len(prods) == 1
+        assert len(product_repo.list_stock_movements()) == 1, "Stok awal harus tercatat di mutasi"
+
+        # Tambah produk kedua yang belum terjual lalu hapus permanen
+        temp_prod = product_repo.create_product(
+            nama="Produk Salah Input",
+            barcode="TEMP-01",
+            stok=5,
+            harga_beli=1000,
+            harga_jual=2000,
+            initial_stock_user_id=wizard.created_user["id"],
+        )
+        del_res = product_repo.delete_or_deactivate_product(temp_prod["id"])
+        assert del_res["action"] == "deleted"
+        assert product_repo.get_product(temp_prod["id"]) is None
+        print("[PASS] 4. Tambah produk + stok awal tercatat + hapus produk belum terjual berfungsi")
+
+        # 5. Uji Import CSV dengan banner judul di baris 1, curah 0.250 & 1.500, dan cp1252
+        csv_path = TEST_DIR / "ekspor_toko_lain.csv"
+        csv_content = (
+            "LAPORAN DATA BARANG TOKO LAMA\n"
+            "\n"
+            "kode_barang;nama_barang;kategori;satuan;is_curah;hpp;harga_jual;stok;grosir\n"
+            "CURAH-01;Beras Pulen;Sembako;kg;1;13.000;15.000;1.500;5:14.500\n"
+            "CURAH-02;Lada Bubuk;Bumbu;kg;Ya;50.000;65.000;0.250;\n"
+        )
+        csv_path.write_bytes(csv_content.encode("cp1252"))
+        imp = excel_import_service.import_products_from_file(
+            csv_path,
+            user_id=wizard.created_user["id"],
+            on_duplicate="update",
+        )
+        assert imp["inserted"] == 2 and not imp["errors"], f"Import gagal: {imp}"
+        beras = product_repo.get_by_barcode("CURAH-01")
+        lada = product_repo.get_by_barcode("CURAH-02")
+        assert beras is not None and abs(float(beras["stok"]) - 1.5) < 1e-6
+        assert beras["harga_jual"] == 15000.0
+        assert lada is not None and abs(float(lada["stok"]) - 0.25) < 1e-6
+        print("[PASS] 5. Import CSV (banner baris 1, cp1252, curah 0.250 & 1.500, harga 15.000) lulus")
+
+        # 6. Transaksi POS Tunai (pelanggan umum -> customer_id None) & Bon
+        win.switch_page("pos")
+        mie = product_repo.get_by_barcode("8990001112223")
+        assert mie is not None
+        win.pos_view._add_product_to_cart(mie, add_qty=10.0)
+        assert win.pos_view._current_grand_total() == 27000.0, "Harga grosir 10 x 2700 harus aktif"
+        win.pos_view.bayar_spin.setValue(30000.0)
+        win.pos_view._handle_checkout()
+
+        # Setelah terjual, hapus produk harus menonaktifkan (bukan hard-delete)
+        deact_res = product_repo.delete_or_deactivate_product(mie["id"])
+        assert deact_res["action"] == "deactivated"
+
+        # Buat pelanggan, lalu transaksi Bon dengan beras curah 1.5 kg
+        cust = customer_repo.create_customer(
+            nama="Warung Bu Ani",
+            no_hp="081299998888",
+            limit_utang=100000.0,
+        )
+        win.pos_view.refresh_data()
+        assert win.pos_view.customer_combo.currentData() is None, "Default tetap Pelanggan Umum!"
+        win.pos_view._add_product_to_cart(beras, add_qty=1.5)
+        win.pos_view.btn_bon.setChecked(True)
+        win.pos_view._set_payment_method("bon")
+        assert win.pos_view.customer_combo.currentData() == cust["id"]
+        win.pos_view._handle_checkout()
+
+        # Cek laporan & riwayat transaksi + cetak ulang
+        win.switch_page("reports")
+        assert win.reports_view is not None
+        assert win.reports_view.trx_table.rowCount() == 2
+        win.reports_view.trx_table.selectRow(0)
+        win.reports_view._handle_reprint_selected()
+        assert printer_service.get_last_receipt() is not None
+        print("[PASS] 6. POS Tunai (grosir), Bon (curah), soft-delete aman, & Riwayat Nota lulus")
+
+        # 7. Kelola Akun di Pengaturan (buat Kasir, ganti password, login, hapus)
+        kasir = user_repo.create_user("Kasir Shift 1", "kasir1", "kasir123", role="kasir")
+        assert user_repo.authenticate_user("kasir1", "kasir123") is not None
+        user_repo.update_user_password(kasir["id"], "baru456")
+        assert user_repo.authenticate_user("kasir1", "baru456") is not None
+        user_repo.delete_user(kasir["id"], current_user_id=wizard.created_user["id"])
+        assert user_repo.authenticate_user("kasir1", "baru456") is None
+        print("[PASS] 7. Pengaturan akun (buat kasir, ganti password, hapus akun aman) lulus")
+
+        win.close()
+        win.deleteLater()
+    finally:
+        QMessageBox.information = orig_info  # type: ignore[assignment]
+        QMessageBox.warning = orig_warn  # type: ignore[assignment]
+        QMessageBox.critical = orig_crit  # type: ignore[assignment]
+        if TEST_DIR.exists():
+            shutil.rmtree(TEST_DIR)
+
+    print("\nSEMUA 7 PENGUJIAN FRESH INSTALL KOSONG & UI END-TO-END LULUS 100%!")
+
+
+if __name__ == "__main__":
+    run_tests()

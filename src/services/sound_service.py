@@ -137,6 +137,7 @@ def _play_audio_sync(wav_path: Path, announcement: str, speak_text: bool) -> Non
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
         else:
             # Fallback opsional di Linux desktop jika aplay/espeak tersedia (tidak crash jika tidak ada)

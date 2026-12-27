@@ -21,11 +21,12 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import customer_repo, product_repo, report_repo
-from src.services import printer_service, sound_service
+from src.services import config_service, printer_service, sound_service
 from src.ui.debt_view import DebtView
 from src.ui.pos_view import PosView
 from src.ui.products_view import ProductsView
 from src.ui.reports_view import ReportsView
+from src.ui.settings_view import SettingsView
 from src.ui.stock_view import StockView
 from src.ui.styles import format_rupiah
 
@@ -53,13 +54,14 @@ class HomeView(QWidget):
         flow_row.setSpacing(10)
 
         steps: list[tuple[str, str, str, bool]] = []
+        steps.append(("products", "1. Master Barang", "Input / Import Excel", False))
         if self.is_admin:
-            steps.append(("stock", "1. Restok Masuk", "Update Stok & HPP", False))
-        steps.append(("products", "Master Barang", "Harga Grosir & Curah", False))
+            steps.append(("stock", "2. Stok / Restok", "Update Stok & HPP", False))
         steps.append(("pos", "Kasir (POS)", "Transaksi Cepat", True))
-        steps.append(("debt", "Piutang / Bon", "Cicilan & Limit", False))
+        steps.append(("debt", "Piutang / Bon", "Pelanggan & Cicilan", False))
         if self.is_admin:
             steps.append(("reports", "Laporan & Backup", "Omzet & Laba Kotor", False))
+            steps.append(("settings", "Pengaturan", "Toko, Printer & Kasir", False))
 
         for key, title, subtitle, is_primary in steps:
             btn = QPushButton(f"{title}\n{subtitle}")
@@ -95,6 +97,16 @@ class HomeView(QWidget):
             kpi_grid, 0, 3, "STOK PERLU RESTOK", "#DC2626"
         )
         layout.addLayout(kpi_grid)
+
+        self.onboarding_banner = QLabel(
+            "Database baru masih kosong. Mulai dengan menambahkan barang di menu "
+            "'Master Barang' (input manual atau Import Excel/CSV), lalu transaksi di 'Kasir (POS)'."
+        )
+        self.onboarding_banner.setObjectName("LowStockBanner")
+        self.onboarding_banner.setWordWrap(True)
+        self.onboarding_banner.setVisible(False)
+        layout.addWidget(self.onboarding_banner)
+
         layout.addStretch(1)
 
     def _create_kpi_card(
@@ -137,9 +149,12 @@ class HomeView(QWidget):
         """Memperbarui angka ringkasan hari ini di halaman Beranda."""
         today_str = date.today().isoformat()
         summary = report_repo.get_sales_summary(today_str, today_str)
+        all_products = product_repo.list_products(active_only=True)
         low_products = product_repo.get_low_stock_products()
         customers = customer_repo.list_customers()
         total_piutang = round(sum(float(c["total_utang"]) for c in customers), 2)
+
+        self.onboarding_banner.setVisible(len(all_products) == 0)
 
         self.lbl_omzet[0].setText(format_rupiah(summary["total_omzet"]))
         self.lbl_omzet[1].setText(f"{summary['total_transaksi']} nota hari ini")
@@ -155,13 +170,14 @@ class HomeView(QWidget):
         self.lbl_piutang[1].setText(f"{len(customers)} pelanggan terdaftar")
 
         self.lbl_low_stock[0].setText(f"{len(low_products)} barang")
-        self.lbl_low_stock[1].setText("Stok ≤ batas minimum")
+        self.lbl_low_stock[1].setText(f"Dari {len(all_products)} produk aktif")
 
 
 class MainWindow(QMainWindow):
     """Kerangka utama desktop Windows bergaya SID Retail PRO v5 (Top Ribbon + Stack)."""
 
     logout_requested = Signal()
+    config_changed = Signal(dict)
 
     def __init__(
         self,
@@ -173,24 +189,23 @@ class MainWindow(QMainWindow):
         self.current_user = current_user
         self.is_admin = current_user.get("role") == "admin"
 
+        base_cfg = config_service.load_config()
         self.printer_config: dict = {
-            "mode": "simulate",
-            "paper_width": 58,
-            "usb_vendor_id": None,
-            "usb_product_id": None,
-            "store_info": dict(printer_service.DEFAULT_STORE_INFO),
+            **base_cfg,
             **(printer_config or {}),
         }
+        if not self.printer_config.get("store_info"):
+            self.printer_config["store_info"] = dict(printer_service.DEFAULT_STORE_INFO)
 
-        self.setWindowTitle("Minimarket POS — SID Retail PRO Style")
-        self.resize(1280, 780)
-        self.setMinimumSize(1024, 660)
+        self.resize(1180, 680)
+        self.setMinimumSize(940, 580)
 
         self._nav_buttons: dict[str, QPushButton] = {}
         self._pages: dict[str, QWidget] = {}
         self._page_indices: dict[str, int] = {}
 
         self._build_ui()
+        self._apply_config_to_ui()
         self._wire_cross_view_signals()
         self._select_default_page()
 
@@ -206,11 +221,11 @@ class MainWindow(QMainWindow):
         title_bar = QFrame()
         title_bar.setObjectName("TopTitleBar")
         title_layout = QHBoxLayout(title_bar)
-        title_layout.setContentsMargins(14, 8, 14, 8)
+        title_layout.setContentsMargins(14, 6, 14, 6)
         title_layout.setSpacing(10)
 
-        brand_title = QLabel("MINIMARKET POS PRO v1.0")
-        brand_title.setObjectName("AppBrandTitle")
+        self.brand_title = QLabel("MINIMARKET POS PRO")
+        self.brand_title.setObjectName("AppBrandTitle")
         brand_sub = QLabel("|  Aplikasi Kasir & Inventaris Desktop (100% Offline)")
         brand_sub.setObjectName("AppBrandSubtitle")
 
@@ -229,7 +244,7 @@ class MainWindow(QMainWindow):
         self.logout_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logout_button.clicked.connect(self._handle_logout)
 
-        title_layout.addWidget(brand_title)
+        title_layout.addWidget(self.brand_title)
         title_layout.addWidget(brand_sub)
         title_layout.addStretch(1)
         title_layout.addWidget(role_badge)
@@ -241,7 +256,7 @@ class MainWindow(QMainWindow):
         ribbon_bar = QFrame()
         ribbon_bar.setObjectName("RibbonBar")
         ribbon_layout = QHBoxLayout(ribbon_bar)
-        ribbon_layout.setContentsMargins(10, 6, 10, 6)
+        ribbon_layout.setContentsMargins(10, 5, 10, 5)
         ribbon_layout.setSpacing(6)
 
         self.nav_group = QButtonGroup(self)
@@ -273,20 +288,41 @@ class MainWindow(QMainWindow):
                 "reports", "Laporan & Backup", self.reports_view, ribbon_layout
             )
 
+        self.settings_view: Optional[SettingsView] = None
+        if self.is_admin:
+            self.settings_view = SettingsView(
+                current_user=self.current_user,
+                config=self.printer_config,
+            )
+            self._register_page(
+                "settings", "Pengaturan", self.settings_view, ribbon_layout
+            )
+
         ribbon_layout.addStretch(1)
         root_layout.addWidget(ribbon_bar)
         root_layout.addWidget(self.stack, 1)
 
         # === 3. Status Bar Bawah ===
         self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+
+    def _apply_config_to_ui(self) -> None:
+        store_nama = str(
+            (self.printer_config.get("store_info") or {}).get("nama") or "MINIMARKET POS"
+        )
+        self.setWindowTitle(f"{store_nama} — Kasir Minimarket")
+        self.brand_title.setText(store_nama.upper())
+        self.pos_view.qris_sound_cb.setChecked(
+            bool(self.printer_config.get("qris_sound_enabled", True))
+        )
+
         role_text = "Admin / Pemilik" if self.is_admin else "Kasir"
         mode_text = str(self.printer_config.get("mode", "simulate")).upper()
         self.status_bar.showMessage(
             f"Operator: {self.current_user['nama']} ({role_text})  |  "
-            f"Printer: {mode_text} ({self.printer_config['paper_width']}mm)  |  "
+            f"Printer: {mode_text} ({self.printer_config.get('paper_width', 58)}mm)  |  "
             "F1: Cari  •  F2: Qty  •  F8: Simpan & Cetak  •  F9: Cetak Ulang  •  Esc: Batal"
         )
-        self.setStatusBar(self.status_bar)
 
     def _register_page(
         self,
@@ -313,6 +349,7 @@ class MainWindow(QMainWindow):
 
     def _wire_cross_view_signals(self) -> None:
         self.home_view.navigate_requested.connect(self.switch_page)
+        self.pos_view.navigate_requested.connect(self.switch_page)
         self.pos_view.transaction_completed.connect(self._on_transaction_completed)
         self.pos_view.reprint_requested.connect(self._on_reprint_last_receipt)
         self.debt_view.debt_changed.connect(self._on_debt_changed)
@@ -320,6 +357,19 @@ class MainWindow(QMainWindow):
         if self.stock_view is not None:
             self.products_view.products_changed.connect(self.stock_view.refresh_data)
             self.stock_view.stock_changed.connect(self.products_view.refresh_data)
+
+        if self.reports_view is not None:
+            self.reports_view.reprint_transaction_requested.connect(
+                self._on_reprint_specific_transaction
+            )
+
+        if self.settings_view is not None:
+            self.settings_view.config_updated.connect(self._on_config_updated)
+
+    def _on_config_updated(self, new_config: dict) -> None:
+        self.printer_config = dict(new_config)
+        self._apply_config_to_ui()
+        self.config_changed.emit(self.printer_config)
 
     def _on_transaction_completed(self, transaction: dict) -> None:
         if (
@@ -375,13 +425,33 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Gagal Cetak Ulang", result["message"])
 
+    def _on_reprint_specific_transaction(self, transaction: dict) -> None:
+        result = printer_service.print_receipt(
+            transaction_data=transaction,
+            items=transaction.get("items", []),
+            store_info=self.printer_config.get("store_info"),
+            mode=str(self.printer_config.get("mode", "simulate")),
+            paper_width=int(self.printer_config.get("paper_width", 58)),
+            usb_vendor_id=self.printer_config.get("usb_vendor_id"),
+            usb_product_id=self.printer_config.get("usb_product_id"),
+        )
+        if result["success"]:
+            self.status_bar.showMessage(f"Cetak ulang: {result['message']}", 5000)
+            QMessageBox.information(self, "Cetak Ulang Struk", result["message"])
+        else:
+            QMessageBox.warning(self, "Gagal Cetak Ulang", result["message"])
+
     def _on_debt_changed(self) -> None:
         self.home_view.refresh_data()
         if self.reports_view is not None:
             self.reports_view.refresh_data()
 
     def _select_default_page(self) -> None:
-        self.switch_page("pos")
+        # Jika database masih kosong (install baru), tampilkan Beranda agar alur kerja awal jelas
+        if self.is_admin and not product_repo.list_products(active_only=True):
+            self.switch_page("home")
+        else:
+            self.switch_page("pos")
 
     def switch_page(self, key: str) -> None:
         """Berpindah ke halaman target, menyegarkan data, dan auto-focus barcode di POS."""

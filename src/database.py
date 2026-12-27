@@ -206,6 +206,13 @@ def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
                 conn.execute(statement)
 
 
+def has_any_user(db_path: Optional[Union[str, Path]] = None) -> bool:
+    """Mengembalikan True jika minimal satu akun pengguna sudah terdaftar di database."""
+    with closing(get_connection(db_path)) as conn:
+        row = conn.execute("SELECT 1 FROM users LIMIT 1;").fetchone()
+        return row is not None
+
+
 def seed_data(db_path: Optional[Union[str, Path]] = None) -> None:
     """Mengisi data awal (dummy) secara idempoten untuk pengujian lokal & demo."""
     default_users = (

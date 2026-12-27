@@ -116,8 +116,12 @@ def _normalize_header(raw: Any) -> str:
     return text
 
 
-def _parse_number(raw: Any, default: float = 0.0) -> float:
-    """Mengubah nilai angka Excel/CSV (termasuk 'Rp 15.000', '12,5', dll.) menjadi float."""
+def _parse_number(
+    raw: Any,
+    default: float = 0.0,
+    is_currency: bool = False,
+) -> float:
+    """Mengubah nilai angka Excel/CSV (termasuk 'Rp 15.000', '12,5', '0.250') menjadi float."""
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -132,23 +136,37 @@ def _parse_number(raw: Any, default: float = 0.0) -> float:
     # Hapus prefiks mata uang dan spasi
     cleaned = re.sub(r"(?i)rp\.?", "", text).replace(" ", "")
 
-    # Deteksi pemisah ribuan Indonesia (mis. "15.000" atau "1.250.000") vs desimal ("1.5" / "1,5")
+    # Deteksi pemisah ribuan Indonesia (mis. "15.000" atau "1.250.000") vs desimal ("0.250" / "1,5")
     if "," in cleaned and "." in cleaned:
         if cleaned.rfind(",") > cleaned.rfind("."):
             cleaned = cleaned.replace(".", "").replace(",", ".")
         else:
             cleaned = cleaned.replace(",", "")
     elif "," in cleaned:
-        # "1,5" -> desimal; "15,000" -> ribuan jika tepat 3 digit di belakang koma
         parts = cleaned.split(",")
-        if len(parts) == 2 and len(parts[1]) == 3 and parts[0].isdigit():
+        if (
+            is_currency
+            and len(parts) == 2
+            and len(parts[1]) == 3
+            and parts[0].lstrip("-").isdigit()
+            and parts[0].lstrip("-") != "0"
+        ):
             cleaned = "".join(parts)
         else:
             cleaned = cleaned.replace(",", ".")
     elif "." in cleaned:
         parts = cleaned.split(".")
-        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and parts[0].lstrip("-").isdigit()):
-            # Contoh: "15.000" atau "1.250.000"
+        if len(parts) > 2:
+            # Contoh: "1.250.000"
+            cleaned = "".join(parts)
+        elif (
+            is_currency
+            and len(parts) == 2
+            and len(parts[1]) == 3
+            and parts[0].lstrip("-").isdigit()
+            and parts[0].lstrip("-") != "0"
+        ):
+            # Contoh harga: "15.000" atau "2.500" (bukan "0.250" atau qty curah "1.500")
             cleaned = "".join(parts)
 
     try:
@@ -187,8 +205,8 @@ def _parse_grosir_string(raw: Any) -> list[tuple[float, float]]:
         match = re.split(r"[:=]", part, maxsplit=1)
         if len(match) != 2:
             raise ValueError(f"Format kolom grosir tidak valid: '{part}' (gunakan contoh '10:2700;24:2500').")
-        min_qty = _parse_number(match[0].replace(">=", "").replace("≥", ""))
-        harga = _parse_number(match[1])
+        min_qty = _parse_number(match[0].replace(">=", "").replace("≥", ""), is_currency=False)
+        harga = _parse_number(match[1], is_currency=True)
         if min_qty <= 0 or harga < 0:
             raise ValueError(f"Nilai tier grosir tidak valid: '{part}'.")
         tiers.append((min_qty, harga))
@@ -220,6 +238,17 @@ def _map_headers(raw_headers: list[Any]) -> tuple[dict[str, int], list[tuple[int
     return col_map, tier_pairs
 
 
+def _read_text_with_fallback(file_path: Path) -> str:
+    """Membaca file CSV dengan UTF-8 lalu fallback ke cp1252/latin-1 (ekspor Excel Windows)."""
+    raw_bytes = file_path.read_bytes()
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("latin-1", errors="replace")
+
+
 def _read_raw_rows(file_path: Path) -> list[list[Any]]:
     suffix = file_path.suffix.lower()
     if suffix == ".xlsx":
@@ -238,16 +267,21 @@ def _read_raw_rows(file_path: Path) -> list[list[Any]]:
             wb.close()
 
     if suffix in (".csv", ".txt"):
-        content = file_path.read_text(encoding="utf-8-sig")
-        sample = content[:4096]
+        content = _read_text_with_fallback(file_path)
+        lines = content.splitlines()
+        sample_lines = [ln for ln in lines[:20] if ln.strip()]
         delimiter = ","
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-            delimiter = dialect.delimiter
-        except csv.Error:
-            if ";" in sample and "," not in sample.splitlines()[0]:
-                delimiter = ";"
-        reader = csv.reader(content.splitlines(), delimiter=delimiter)
+        best_score = 0
+        for candidate in (";", ",", "\t"):
+            counts = [ln.count(candidate) for ln in sample_lines if ln.count(candidate) > 0]
+            if not counts:
+                continue
+            # Skor berdasarkan jumlah baris berkolom dan konsistensi jumlah delimiter
+            score = len(counts) * max(counts)
+            if score > best_score:
+                best_score = score
+                delimiter = candidate
+        reader = csv.reader(lines, delimiter=delimiter)
         return [list(row) for row in reader]
 
     raise ValueError(
@@ -270,20 +304,29 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
     if not raw_rows:
         raise ValueError("File Excel/CSV kosong.")
 
-    # Cari baris header pertama yang tidak kosong
-    header_row_idx = 0
-    while header_row_idx < len(raw_rows) and not any(
-        str(c or "").strip() for c in raw_rows[header_row_idx]
-    ):
-        header_row_idx += 1
+    # Pindai hingga 15 baris pertama untuk menemukan baris header (aman meski ada judul laporan di baris 1)
+    header_row_idx: Optional[int] = None
+    col_map: dict[str, int] = {}
+    tier_pairs: list[tuple[int, int]] = []
+    non_empty_seen = 0
 
-    if header_row_idx >= len(raw_rows):
+    for idx, candidate in enumerate(raw_rows):
+        if not any(str(c or "").strip() for c in candidate):
+            continue
+        non_empty_seen += 1
+        c_map, t_pairs = _map_headers(candidate)
+        if "nama" in c_map:
+            header_row_idx = idx
+            col_map = c_map
+            tier_pairs = t_pairs
+            break
+        if non_empty_seen >= 15:
+            break
+
+    if non_empty_seen == 0:
         raise ValueError("Header kolom tidak ditemukan di dalam file.")
 
-    headers = raw_rows[header_row_idx]
-    col_map, tier_pairs = _map_headers(headers)
-
-    if "nama" not in col_map:
+    if header_row_idx is None or "nama" not in col_map:
         raise ValueError(
             "Kolom nama produk tidak ditemukan. Pastikan ada header seperti "
             "'nama', 'nama_barang', atau 'nama_produk'."
@@ -321,10 +364,10 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
             satuan = str(_cell(row, "satuan") or "pcs").strip() or "pcs"
             is_curah = _parse_is_curah(_cell(row, "is_curah"))
 
-            harga_beli = _parse_number(_cell(row, "harga_beli"), default=0.0)
-            harga_jual = _parse_number(_cell(row, "harga_jual"), default=0.0)
-            stok = _parse_number(_cell(row, "stok"), default=0.0)
-            stok_minimum = _parse_number(_cell(row, "stok_minimum"), default=5.0)
+            harga_beli = _parse_number(_cell(row, "harga_beli"), default=0.0, is_currency=True)
+            harga_jual = _parse_number(_cell(row, "harga_jual"), default=0.0, is_currency=True)
+            stok = _parse_number(_cell(row, "stok"), default=0.0, is_currency=False)
+            stok_minimum = _parse_number(_cell(row, "stok_minimum"), default=5.0, is_currency=False)
 
             if harga_beli < 0 or harga_jual < 0 or stok < 0 or stok_minimum < 0:
                 raise ValueError("Harga dan stok tidak boleh bernilai negatif.")
@@ -341,8 +384,8 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
                 m_val = row[min_idx] if min_idx < len(row) else None
                 p_val = row[price_idx] if price_idx < len(row) else None
                 if str(m_val or "").strip() and str(p_val or "").strip():
-                    mq = _parse_number(m_val)
-                    hp = _parse_number(p_val)
+                    mq = _parse_number(m_val, is_currency=False)
+                    hp = _parse_number(p_val, is_currency=True)
                     if mq <= 0 or hp < 0:
                         raise ValueError("Nilai kolom grosir_min / grosir_harga tidak valid.")
                     tiers.append((mq, hp))

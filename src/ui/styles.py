@@ -157,11 +157,11 @@ QPushButton[ribbonButton="true"] {
     color: #0F172A;
     border: 1px solid #94A3B8;
     border-radius: 3px;
-    padding: 6px 14px;
+    padding: 5px 12px;
     font-size: 12px;
     font-weight: 700;
-    min-width: 96px;
-    min-height: 44px;
+    min-width: 88px;
+    min-height: 36px;
 }
 
 QPushButton[ribbonButton="true"]:hover {
@@ -181,6 +181,11 @@ QFrame#Card, QFrame#LoginCard, QGroupBox {
     background-color: #FFFFFF;
     border: 1px solid #94A3B8;
     border-radius: 3px;
+}
+
+QScrollArea {
+    background-color: transparent;
+    border: none;
 }
 
 QFrame#LoginCard {
@@ -203,7 +208,7 @@ QLabel#LedTotalCaption {
 QLabel#LedTotalValue {
     color: #4ADE80;
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 34px;
+    font-size: 30px;
     font-weight: 800;
 }
 
@@ -217,8 +222,8 @@ QGroupBox {
     font-weight: 800;
     font-size: 12px;
     color: #1E293B;
-    margin-top: 10px;
-    padding: 12px 10px 10px 10px;
+    margin-top: 9px;
+    padding: 10px 8px 8px 8px;
 }
 
 QGroupBox::title {
@@ -236,7 +241,7 @@ QPushButton {
     color: #0F172A;
     border: 1px solid #94A3B8;
     border-radius: 3px;
-    padding: 6px 12px;
+    padding: 5px 11px;
     font-weight: 700;
     min-height: 20px;
 }
@@ -253,6 +258,26 @@ QPushButton:disabled {
     background-color: #F1F5F9;
     color: #94A3B8;
     border-color: #CBD5E1;
+}
+
+QPushButton[methodButton="true"] {
+    background-color: #F1F5F9;
+    color: #334155;
+    border: 1px solid #94A3B8;
+    padding: 6px 10px;
+    font-weight: 700;
+}
+
+QPushButton[methodButton="true"]:hover {
+    background-color: #DBEAFE;
+    border-color: #2563EB;
+}
+
+QPushButton[methodButton="true"]:checked {
+    background-color: #1D4ED8;
+    color: #FFFFFF;
+    border: 2px solid #1E3A8A;
+    font-weight: 800;
 }
 
 QPushButton#PrimaryButton {
@@ -301,7 +326,7 @@ QPushButton[quickItemButton="true"] {
     border: 1px solid #94A3B8;
     border-radius: 3px;
     text-align: left;
-    padding: 6px 8px;
+    padding: 5px 8px;
     font-size: 12px;
     font-weight: 700;
 }

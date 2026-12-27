@@ -101,3 +101,66 @@ def create_user(
                 (cursor.lastrowid,),
             ).fetchone()
             return dict(row)
+
+
+def update_user_password(
+    user_id: int,
+    new_plain_password: str,
+    db_path: DbPath = None,
+) -> None:
+    """Mengubah password pengguna dengan hash PBKDF2-HMAC-SHA256 baru."""
+    if not isinstance(new_plain_password, str) or len(new_plain_password) < 4:
+        raise ValueError("Password baru minimal 4 karakter.")
+
+    password_hash = database.hash_password(new_plain_password)
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?;",
+                (password_hash, user_id),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError(f"Pengguna dengan id={user_id} tidak ditemukan.")
+
+
+def delete_user(
+    user_id: int,
+    current_user_id: Optional[int] = None,
+    db_path: DbPath = None,
+) -> None:
+    """Menghapus akun pengguna jika bukan akun aktif, bukan admin terakhir, dan belum bertransaksi."""
+    if current_user_id is not None and int(user_id) == int(current_user_id):
+        raise ValueError("Tidak dapat menghapus akun yang sedang digunakan untuk login.")
+
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            user = conn.execute(
+                "SELECT id, role FROM users WHERE id = ?;",
+                (user_id,),
+            ).fetchone()
+            if user is None:
+                raise ValueError(f"Pengguna dengan id={user_id} tidak ditemukan.")
+
+            if user["role"] == "admin":
+                admin_count = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin';"
+                ).fetchone()["cnt"]
+                if int(admin_count) <= 1:
+                    raise ValueError("Tidak dapat menghapus satu-satunya akun Admin.")
+
+            for table_name, label in (
+                ("transactions", "transaksi penjualan"),
+                ("stock_movements", "riwayat mutasi stok"),
+                ("debt_payments", "riwayat pembayaran piutang"),
+            ):
+                ref_count = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM {table_name} WHERE user_id = ?;",
+                    (user_id,),
+                ).fetchone()["cnt"]
+                if int(ref_count) > 0:
+                    raise ValueError(
+                        f"Akun ini tidak dapat dihapus karena sudah tercatat pada {label}."
+                    )
+
+            conn.execute("DELETE FROM users WHERE id = ?;", (user_id,))
+

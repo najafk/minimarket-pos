@@ -192,6 +192,7 @@ def create_product(
     stok: float = 0.0,
     stok_minimum: float = 5.0,
     is_active: int = 1,
+    initial_stock_user_id: Optional[int] = None,
     db_path: DbPath = None,
 ) -> dict:
     """Membuat produk baru di tabel ``products``."""
@@ -237,6 +238,14 @@ def create_product(
                 ),
             )
             product_id = int(cursor.lastrowid)
+            if initial_stock_user_id is not None and stok_val > 0:
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
+                    VALUES (?, 'masuk', ?, 'Stok awal produk baru', ?, ?);
+                    """,
+                    (product_id, stok_val, int(initial_stock_user_id), now_str),
+                )
             row = conn.execute(
                 """
                 SELECT p.*, c.nama_kategori
@@ -540,4 +549,48 @@ def list_stock_movements(
     with closing(database.get_connection(db_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+
+def delete_or_deactivate_product(
+    product_id: int,
+    db_path: DbPath = None,
+) -> dict:
+    """Menghapus produk bila belum pernah terjual, atau menonaktifkannya jika sudah ada transaksi."""
+    now_str = _now_str()
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            product = conn.execute(
+                "SELECT id, nama FROM products WHERE id = ?;",
+                (product_id,),
+            ).fetchone()
+            if product is None:
+                raise ValueError(f"Produk dengan id={product_id} tidak ditemukan.")
+
+            trx_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM transaction_items WHERE product_id = ?;",
+                (product_id,),
+            ).fetchone()["cnt"]
+
+            if int(trx_count) > 0:
+                conn.execute(
+                    "UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?;",
+                    (now_str, product_id),
+                )
+                return {
+                    "action": "deactivated",
+                    "nama": product["nama"],
+                    "message": (
+                        f"Produk '{product['nama']}' sudah pernah tercatat dalam transaksi "
+                        "sehingga dinonaktifkan (disembunyikan dari kasir) agar riwayat laporan tetap aman."
+                    ),
+                }
+
+            conn.execute("DELETE FROM stock_movements WHERE product_id = ?;", (product_id,))
+            conn.execute("DELETE FROM products WHERE id = ?;", (product_id,))
+            return {
+                "action": "deleted",
+                "nama": product["nama"],
+                "message": f"Produk '{product['nama']}' berhasil dihapus permanen.",
+            }
+
 

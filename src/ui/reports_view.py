@@ -3,7 +3,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -18,12 +18,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from src import database
-from src.models import report_repo
+from src.models import report_repo, transaction_repo
 from src.ui.styles import format_qty, format_rupiah
 
 
@@ -40,21 +41,21 @@ class _MetricCard(QFrame):
         self.setObjectName("Card")
         self.setStyleSheet(
             f"QFrame#Card {{ background-color: #FFFFFF; border: 1px solid #CBD5E1; "
-            f"border-left: 5px solid {accent_color}; border-radius: 8px; }}"
+            f"border-left: 5px solid {accent_color}; border-radius: 6px; }}"
         )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(4)
 
         self.title_label = QLabel(title)
         self.title_label.setStyleSheet(
-            "font-size: 12px; font-weight: 700; color: #475569;"
+            "font-size: 11px; font-weight: 700; color: #475569;"
         )
 
         self.value_label = QLabel("Rp 0")
         self.value_label.setStyleSheet(
-            "font-size: 20px; font-weight: 800; color: #0F172A;"
+            "font-size: 19px; font-weight: 800; color: #0F172A;"
         )
 
         self.sub_label = QLabel("")
@@ -71,17 +72,20 @@ class _MetricCard(QFrame):
 
 
 class ReportsView(QWidget):
-    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Produk Terlaris, dan Backup SQLite."""
+    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Produk Terlaris, Riwayat Nota, & Backup."""
+
+    reprint_transaction_requested = Signal(dict)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._trx_rows: list[dict] = []
         self._build_ui()
         self.refresh_data()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
         # === Header ===
         header_row = QHBoxLayout()
@@ -90,7 +94,7 @@ class ReportsView(QWidget):
         title.setObjectName("PageTitle")
         subtitle = QLabel(
             "Ringkasan omzet, estimasi laba kotor berbasis snapshot HPP, "
-            "kas masuk vs piutang baru, produk terlaris, dan backup 1-klik."
+            "kas masuk vs piutang baru, produk terlaris, riwayat nota, dan backup 1-klik."
         )
         subtitle.setObjectName("MutedLabel")
         title_box.addWidget(title)
@@ -99,7 +103,7 @@ class ReportsView(QWidget):
 
         self.backup_btn = QPushButton("Backup Database Sekarang")
         self.backup_btn.setObjectName("WarningButton")
-        self.backup_btn.setMinimumHeight(38)
+        self.backup_btn.setMinimumHeight(36)
         self.backup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.backup_btn.clicked.connect(self._handle_backup_database)
         header_row.addWidget(self.backup_btn)
@@ -109,8 +113,8 @@ class ReportsView(QWidget):
         filter_card = QFrame()
         filter_card.setObjectName("Card")
         filter_row = QHBoxLayout(filter_card)
-        filter_row.setContentsMargins(14, 10, 14, 10)
-        filter_row.setSpacing(10)
+        filter_row.setContentsMargins(12, 8, 12, 8)
+        filter_row.setSpacing(8)
 
         today = QDate.currentDate()
 
@@ -140,7 +144,7 @@ class ReportsView(QWidget):
         filter_row.addWidget(QLabel("Sampai:"))
         filter_row.addWidget(self.end_date_edit)
         filter_row.addWidget(self.apply_btn)
-        filter_row.addSpacing(12)
+        filter_row.addSpacing(10)
         filter_row.addWidget(today_btn)
         filter_row.addWidget(week_btn)
         filter_row.addWidget(month_btn)
@@ -149,7 +153,7 @@ class ReportsView(QWidget):
 
         # === Kartu Ringkasan KPI ===
         kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(12)
+        kpi_grid.setSpacing(10)
 
         self.card_transaksi = _MetricCard("TOTAL TRANSAKSI", "#2563EB")
         self.card_omzet = _MetricCard("TOTAL OMZET", "#0D9488")
@@ -162,11 +166,13 @@ class ReportsView(QWidget):
         kpi_grid.addWidget(self.card_kas_piutang, 0, 3)
         layout.addLayout(kpi_grid)
 
-        # === Tabel Produk Terlaris ===
-        top_title = QLabel("Produk Terlaris (Berdasarkan Qty & Omzet)")
-        top_title.setObjectName("SectionTitle")
-        layout.addWidget(top_title)
+        # === Tab Produk Terlaris & Riwayat Transaksi ===
+        self.tabs = QTabWidget()
 
+        # Tab 1: Produk Terlaris
+        top_tab = QWidget()
+        top_layout = QVBoxLayout(top_tab)
+        top_layout.setContentsMargins(10, 10, 10, 10)
         self.top_table = QTableWidget(0, 7)
         self.top_table.setHorizontalHeaderLabels(
             [
@@ -195,7 +201,58 @@ class ReportsView(QWidget):
             self.top_table.horizontalHeader().setSectionResizeMode(
                 col, QHeaderView.ResizeMode.ResizeToContents
             )
-        layout.addWidget(self.top_table, 1)
+        top_layout.addWidget(self.top_table, 1)
+
+        # Tab 2: Riwayat Transaksi & Cetak Ulang
+        trx_tab = QWidget()
+        trx_layout = QVBoxLayout(trx_tab)
+        trx_layout.setContentsMargins(10, 10, 10, 10)
+        trx_layout.setSpacing(8)
+
+        trx_bar = QHBoxLayout()
+        trx_hint = QLabel("Pilih nota transaksi lalu klik Cetak Ulang Struk jika diperlukan.")
+        trx_hint.setObjectName("MutedLabel")
+        self.reprint_trx_btn = QPushButton("Cetak Ulang Struk Terpilih")
+        self.reprint_trx_btn.setObjectName("PrimaryButton")
+        self.reprint_trx_btn.clicked.connect(self._handle_reprint_selected)
+        trx_bar.addWidget(trx_hint, 1)
+        trx_bar.addWidget(self.reprint_trx_btn)
+        trx_layout.addLayout(trx_bar)
+
+        self.trx_table = QTableWidget(0, 8)
+        self.trx_table.setHorizontalHeaderLabels(
+            [
+                "No. Struk",
+                "Waktu",
+                "Kasir",
+                "Pelanggan",
+                "Metode",
+                "Status",
+                "Total Belanja",
+                "Sisa Utang",
+            ]
+        )
+        self.trx_table.setAlternatingRowColors(True)
+        self.trx_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.trx_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.trx_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.trx_table.verticalHeader().setVisible(False)
+        self.trx_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        for col in (1, 2, 3, 4, 5, 6, 7):
+            self.trx_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        trx_layout.addWidget(self.trx_table, 1)
+
+        self.tabs.addTab(top_tab, "Produk Terlaris")
+        self.tabs.addTab(trx_tab, "Riwayat Transaksi (0)")
+        layout.addWidget(self.tabs, 1)
 
         self.db_info_label = QLabel(f"Lokasi Database Aktif: {database.DB_PATH}")
         self.db_info_label.setObjectName("MutedLabel")
@@ -221,7 +278,8 @@ class ReportsView(QWidget):
         self.refresh_data()
 
     def refresh_data(self) -> None:
-        """Memuat ulang ringkasan penjualan dan produk terlaris pada rentang terpilih."""
+        """Memuat ulang ringkasan penjualan, produk terlaris, dan riwayat nota."""
+        self.db_info_label.setText(f"Lokasi Database Aktif: {database.DB_PATH}")
         start_str = self.start_date_edit.date().toString("yyyy-MM-dd")
         end_str = self.end_date_edit.date().toString("yyyy-MM-dd")
 
@@ -236,6 +294,7 @@ class ReportsView(QWidget):
         try:
             summary = report_repo.get_sales_summary(start_str, end_str)
             top_products = report_repo.get_top_products(start_str, end_str, limit=15)
+            transactions = report_repo.list_transactions(start_str, end_str, limit=200)
         except Exception as exc:  # pragma: no cover
             QMessageBox.critical(self, "Gagal Memuat Laporan", str(exc))
             return
@@ -290,6 +349,51 @@ class ReportsView(QWidget):
                     item.setFont(bold_font)
                 self.top_table.setItem(idx, col_idx, item)
             self.top_table.setRowHeight(idx, 32)
+
+        self._trx_rows = transactions
+        self.tabs.setTabText(1, f"Riwayat Transaksi ({len(transactions)})")
+        self.trx_table.setRowCount(len(transactions))
+        for idx, trx in enumerate(transactions):
+            values = [
+                trx["nomor_struk"],
+                trx["created_at"],
+                trx.get("kasir_nama") or "-",
+                trx.get("customer_nama") or "Pelanggan Umum",
+                str(trx["metode_bayar"]).upper(),
+                str(trx["status_bayar"]).upper(),
+                format_rupiah(trx["total_harga"]),
+                format_rupiah(trx["sisa_utang"]),
+            ]
+            for col_idx, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if col_idx in (4, 5):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                elif col_idx in (6, 7):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                if col_idx in (0, 6):
+                    item.setFont(bold_font)
+                self.trx_table.setItem(idx, col_idx, item)
+            self.trx_table.setRowHeight(idx, 30)
+
+    def _handle_reprint_selected(self) -> None:
+        row = self.trx_table.currentRow()
+        if not (0 <= row < len(self._trx_rows)):
+            QMessageBox.information(
+                self,
+                "Pilih Transaksi",
+                "Pilih salah satu nota pada tabel Riwayat Transaksi terlebih dahulu.",
+            )
+            return
+        trx_summary = self._trx_rows[row]
+        full_trx = transaction_repo.get_transaction(int(trx_summary["id"]))
+        if full_trx is None:
+            QMessageBox.warning(self, "Tidak Ditemukan", "Detail nota tidak ditemukan.")
+            return
+        full_trx["kasir_nama"] = trx_summary.get("kasir_nama")
+        full_trx["customer_nama"] = trx_summary.get("customer_nama")
+        self.reprint_transaction_requested.emit(full_trx)
 
     def _handle_backup_database(self) -> None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M")

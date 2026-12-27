@@ -152,17 +152,51 @@ def get_unpaid_transactions(customer_id: int, db_path: DbPath = None) -> list[di
 
 
 def get_debt_payments(customer_id: int, db_path: DbPath = None) -> list[dict]:
-    """Mengambil riwayat pembayaran/cicilan bon milik pelanggan."""
+    """Mengambil riwayat pembayaran/cicilan bon milik pelanggan beserta nomor struk."""
     with closing(database.get_connection(db_path)) as conn:
         rows = conn.execute(
             """
-            SELECT * FROM debt_payments
-            WHERE customer_id = ?
-            ORDER BY created_at DESC, id DESC;
+            SELECT dp.*, t.nomor_struk
+            FROM debt_payments dp
+            LEFT JOIN transactions t ON t.id = dp.transaction_id
+            WHERE dp.customer_id = ?
+            ORDER BY dp.created_at DESC, dp.id DESC;
             """,
             (customer_id,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def delete_customer(customer_id: int, db_path: DbPath = None) -> None:
+    """Menghapus pelanggan jika tidak memiliki sisa utang maupun riwayat transaksi."""
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            cust = conn.execute(
+                "SELECT id, nama, total_utang FROM customers WHERE id = ?;",
+                (customer_id,),
+            ).fetchone()
+            if cust is None:
+                raise ValueError(f"Pelanggan dengan id={customer_id} tidak ditemukan.")
+            if float(cust["total_utang"]) > 0:
+                raise ValueError(
+                    f"Pelanggan '{cust['nama']}' masih memiliki sisa utang."
+                )
+
+            trx_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM transactions WHERE customer_id = ?;",
+                (customer_id,),
+            ).fetchone()["cnt"]
+            pay_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM debt_payments WHERE customer_id = ?;",
+                (customer_id,),
+            ).fetchone()["cnt"]
+            if int(trx_cnt) > 0 or int(pay_cnt) > 0:
+                raise ValueError(
+                    f"Pelanggan '{cust['nama']}' tidak dapat dihapus karena sudah memiliki "
+                    "riwayat transaksi / pembayaran bon."
+                )
+
+            conn.execute("DELETE FROM customers WHERE id = ?;", (customer_id,))
 
 
 def record_debt_payment(

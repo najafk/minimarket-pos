@@ -50,6 +50,7 @@ from src.ui.styles import (
     format_qty,
     format_rupiah,
 )
+from src.ui.widgets import FlexDoubleSpinBox
 
 
 class PosView(QWidget):
@@ -57,6 +58,7 @@ class PosView(QWidget):
 
     transaction_completed = Signal(dict)
     reprint_requested = Signal()
+    navigate_requested = Signal(str)
 
     COL_NO = 0
     COL_BARCODE = 1
@@ -184,29 +186,30 @@ class PosView(QWidget):
         self.barcode_input.setFont(barcode_font)
         self.barcode_input.returnPressed.connect(self._handle_barcode_enter)
 
-        self.quick_qty_spin = QDoubleSpinBox()
+        self.quick_qty_spin = FlexDoubleSpinBox()
         self.quick_qty_spin.setRange(1.0, 10000.0)
         self.quick_qty_spin.setDecimals(0)
         self.quick_qty_spin.setValue(1.0)
         self.quick_qty_spin.setFixedWidth(74)
-        self.quick_qty_spin.setMinimumHeight(34)
+        self.quick_qty_spin.setMinimumHeight(32)
+        self.quick_qty_spin.enter_pressed.connect(self._handle_barcode_enter)
 
         self.add_scan_btn = QPushButton("+ Masuk")
         self.add_scan_btn.setObjectName("PrimaryButton")
-        self.add_scan_btn.setMinimumHeight(34)
+        self.add_scan_btn.setMinimumHeight(32)
         self.add_scan_btn.clicked.connect(self._handle_barcode_enter)
 
         self.search_btn = QPushButton("[F1] Cari Barang")
-        self.search_btn.setMinimumHeight(34)
+        self.search_btn.setMinimumHeight(32)
         self.search_btn.clicked.connect(self._open_search_dialog)
 
         self.edit_qty_btn = QPushButton("[F2] Ubah Qty")
-        self.edit_qty_btn.setMinimumHeight(34)
+        self.edit_qty_btn.setMinimumHeight(32)
         self.edit_qty_btn.clicked.connect(self._edit_selected_qty)
 
         self.clear_btn = QPushButton("[Esc] Batal")
         self.clear_btn.setObjectName("DangerButton")
-        self.clear_btn.setMinimumHeight(34)
+        self.clear_btn.setMinimumHeight(32)
         self.clear_btn.clicked.connect(self._handle_clear_cart)
 
         scan_layout.addWidget(scan_lbl)
@@ -223,6 +226,7 @@ class PosView(QWidget):
         # 3. TABEL KERANJANG BELANJA KOTAK-KOTAK TEGAS
         # =====================================================================
         self.cart_table = QTableWidget(0, 9)
+        self.cart_table.setMinimumHeight(180)
         self.cart_table.setHorizontalHeaderLabels(
             [
                 "No",
@@ -274,15 +278,15 @@ class PosView(QWidget):
         # --- Bawah Kiri: Tombol Cepat Barang ---
         quick_group = QGroupBox("Tombol Cepat Barang (Klik Langsung untuk Tambah)")
         self.quick_grid_layout = QGridLayout(quick_group)
-        self.quick_grid_layout.setContentsMargins(8, 8, 8, 8)
+        self.quick_grid_layout.setContentsMargins(8, 6, 8, 6)
         self.quick_grid_layout.setSpacing(6)
         bottom_row.addWidget(quick_group, 3)
 
         # --- Bawah Kanan: Pembayaran & Kembalian Langsung ---
         pay_group = QGroupBox("Pembayaran & Kembalian")
         pay_vbox = QVBoxLayout(pay_group)
-        pay_vbox.setContentsMargins(10, 8, 10, 8)
-        pay_vbox.setSpacing(8)
+        pay_vbox.setContentsMargins(10, 6, 10, 8)
+        pay_vbox.setSpacing(6)
 
         # Pilihan Metode Bayar (Tunai / QRIS / Bon)
         method_row = QHBoxLayout()
@@ -299,6 +303,7 @@ class PosView(QWidget):
             (self.btn_bon, "bon"),
         ):
             btn.setCheckable(True)
+            btn.setProperty("methodButton", True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, m=key: self._set_payment_method(m))
             self.method_group.addButton(btn)
@@ -308,13 +313,13 @@ class PosView(QWidget):
 
         # Form Nominal Pembayaran
         pay_form = QFormLayout()
-        pay_form.setSpacing(6)
+        pay_form.setSpacing(5)
 
         self.subtotal_label = QLabel("Rp 0")
         self.subtotal_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.subtotal_label.setStyleSheet("font-weight: 700;")
 
-        self.diskon_spin = QDoubleSpinBox()
+        self.diskon_spin = FlexDoubleSpinBox()
         self.diskon_spin.setRange(0.0, 100_000_000.0)
         self.diskon_spin.setDecimals(0)
         self.diskon_spin.setSingleStep(500.0)
@@ -323,7 +328,7 @@ class PosView(QWidget):
         self.diskon_spin.valueChanged.connect(self._on_diskon_changed)
 
         self.bayar_title_label = QLabel("Bayar Tunai:")
-        self.bayar_spin = QDoubleSpinBox()
+        self.bayar_spin = FlexDoubleSpinBox()
         self.bayar_spin.setRange(0.0, 1_000_000_000.0)
         self.bayar_spin.setDecimals(0)
         self.bayar_spin.setSingleStep(1000.0)
@@ -334,6 +339,7 @@ class PosView(QWidget):
         bayar_font.setBold(True)
         self.bayar_spin.setFont(bayar_font)
         self.bayar_spin.valueChanged.connect(self._on_bayar_changed)
+        self.bayar_spin.enter_pressed.connect(self._handle_checkout)
 
         # Tombol nominal cepat (khusus tunai)
         self.quick_cash_widget = QWidget()
@@ -397,8 +403,8 @@ class PosView(QWidget):
 
         self.pay_btn = QPushButton("[F8] SIMPAN && CETAK STRUK")
         self.pay_btn.setObjectName("SuccessButton")
-        self.pay_btn.setMinimumHeight(42)
-        self.pay_btn.setStyleSheet("font-size: 14px; font-weight: 800;")
+        self.pay_btn.setMinimumHeight(38)
+        self.pay_btn.setStyleSheet("font-size: 13px; font-weight: 800;")
         self.pay_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pay_btn.clicked.connect(self._handle_checkout)
         pay_vbox.addWidget(self.pay_btn)
@@ -458,21 +464,20 @@ class PosView(QWidget):
 
         self.customer_combo.blockSignals(True)
         self.customer_combo.clear()
-        default_idx = 0
-        for idx, cust in enumerate(self._customers_cache):
+        self.customer_combo.addItem("— Pelanggan Umum (Tunai / QRIS) —", None)
+
+        for cust in self._customers_cache:
             label = (
                 f"{cust['nama']} — Utang: {format_rupiah(cust['total_utang'])} "
                 f"/ Limit: {format_rupiah(cust['limit_utang'])}"
             )
             self.customer_combo.addItem(label, int(cust["id"]))
-            if cust["nama"] == "Pelanggan Umum":
-                default_idx = idx
 
         if selected_id is not None:
             found = self.customer_combo.findData(selected_id)
-            self.customer_combo.setCurrentIndex(found if found >= 0 else default_idx)
+            self.customer_combo.setCurrentIndex(found if found >= 0 else 0)
         else:
-            self.customer_combo.setCurrentIndex(default_idx)
+            self.customer_combo.setCurrentIndex(0)
         self.customer_combo.blockSignals(False)
 
     def _rebuild_quick_products_grid(self) -> None:
@@ -483,6 +488,32 @@ class PosView(QWidget):
                 widget.deleteLater()
 
         products = product_repo.list_products(active_only=True)[:9]
+        if not products:
+            empty_box = QWidget()
+            empty_vbox = QVBoxLayout(empty_box)
+            empty_vbox.setContentsMargins(12, 12, 12, 12)
+            empty_vbox.setSpacing(8)
+            empty_vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            msg = QLabel(
+                "Belum ada barang di database.\n"
+                "Tambahkan produk baru atau import dari Excel/CSV terlebih dahulu."
+            )
+            msg.setObjectName("MutedLabel")
+            msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            msg.setWordWrap(True)
+            empty_vbox.addWidget(msg)
+
+            open_products_btn = QPushButton("Buka Master Barang / Import Excel")
+            open_products_btn.setObjectName("PrimaryButton")
+            open_products_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            open_products_btn.clicked.connect(
+                lambda: self.navigate_requested.emit("products")
+            )
+            empty_vbox.addWidget(open_products_btn, 0, Qt.AlignmentFlag.AlignCenter)
+            self.quick_grid_layout.addWidget(empty_box, 0, 0)
+            return
+
         cols = 3
         for idx, prod in enumerate(products):
             is_curah = int(prod["is_curah"])
@@ -496,7 +527,7 @@ class PosView(QWidget):
             )
             btn = QPushButton(text)
             btn.setProperty("quickItemButton", True)
-            btn.setMinimumHeight(46)
+            btn.setMinimumHeight(44)
             btn.setEnabled(stok > 0)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(
@@ -786,9 +817,11 @@ class PosView(QWidget):
         if method == "bon":
             current = self._selected_customer()
             if current is None or float(current["limit_utang"]) <= 0:
-                for idx, cust in enumerate(self._customers_cache):
+                for cust in self._customers_cache:
                     if float(cust["limit_utang"]) > 0:
-                        self.customer_combo.setCurrentIndex(idx)
+                        combo_idx = self.customer_combo.findData(int(cust["id"]))
+                        if combo_idx >= 0:
+                            self.customer_combo.setCurrentIndex(combo_idx)
                         break
 
         self._recalculate_totals()
@@ -887,8 +920,15 @@ class PosView(QWidget):
             self.change_value_label.setText(format_rupiah(sisa_nota))
             cust = self._selected_customer()
             if cust is None:
-                self.bon_status_label.setText("Pilih pelanggan untuk transaksi Bon.")
+                msg = (
+                    "Belum ada pelanggan terdaftar. Tambahkan pelanggan di menu Piutang / Bon."
+                    if not self._customers_cache
+                    else "Pilih pelanggan (bukan Pelanggan Umum) untuk transaksi Bon."
+                )
+                self.bon_status_label.setText(msg)
                 self.bon_status_label.setObjectName("ErrorLabel")
+                self.bon_status_label.style().unpolish(self.bon_status_label)
+                self.bon_status_label.style().polish(self.bon_status_label)
                 self.bon_status_label.setVisible(True)
                 can_checkout = False
             else:
@@ -946,10 +986,16 @@ class PosView(QWidget):
         self.qris_confirm_cb.setChecked(False)
         self._metode_bayar = "tunai"
         self.btn_tunai.setChecked(True)
+        self.customer_combo.setCurrentIndex(0)
         self._render_cart_table()
         self._recalculate_totals()
 
     def _handle_checkout(self) -> None:
+        # Pastikan angka yang baru diketik di spinbox langsung terbaca sebelum validasi F8
+        self.diskon_spin.interpretText()
+        self.bayar_spin.interpretText()
+        self._recalculate_totals()
+
         if not self._cart:
             QMessageBox.information(
                 self,
@@ -971,21 +1017,16 @@ class PosView(QWidget):
         grand_total = self._current_grand_total()
         method = self._metode_bayar
         cust = self._selected_customer()
-        customer_id: Optional[int] = None
+        customer_id: Optional[int] = int(cust["id"]) if cust is not None else None
 
         if method == "tunai":
             bayar = round(float(self.bayar_spin.value()), 2)
-            if cust is not None and cust["nama"] != "Pelanggan Umum":
-                customer_id = int(cust["id"])
         elif method == "qris":
             bayar = grand_total
-            if cust is not None and cust["nama"] != "Pelanggan Umum":
-                customer_id = int(cust["id"])
         else:
             if cust is None:
                 QMessageBox.warning(self, "Validasi Bon", "Pilih pelanggan terlebih dahulu.")
                 return
-            customer_id = int(cust["id"])
             bayar = round(float(self.bayar_spin.value()), 2)
 
         grosir_map = {

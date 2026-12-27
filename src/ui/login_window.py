@@ -20,11 +20,22 @@ class LoginWindow(QWidget):
 
     login_successful = Signal(dict)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        store_name: str = "MINIMARKET POS",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Login - Aplikasi Kasir & Inventaris Minimarket")
+        self._store_name = store_name.strip() or "MINIMARKET POS"
+        self.setWindowTitle(f"Login - {self._store_name}")
         self.setMinimumSize(460, 420)
         self._build_ui()
+
+    def set_store_name(self, store_name: str) -> None:
+        cleaned = store_name.strip() or "MINIMARKET POS"
+        self._store_name = cleaned
+        self.setWindowTitle(f"Login - {cleaned}")
+        self.title_label.setText(cleaned.upper())
 
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
@@ -42,9 +53,10 @@ class LoginWindow(QWidget):
         card_layout.setContentsMargins(28, 28, 28, 28)
         card_layout.setSpacing(12)
 
-        title_label = QLabel("MINIMARKET POS")
-        title_label.setObjectName("PageTitle")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_label = QLabel(self._store_name.upper())
+        self.title_label.setObjectName("PageTitle")
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_label.setWordWrap(True)
 
         subtitle_label = QLabel("Sistem Kasir & Inventaris Desktop (Offline)")
         subtitle_label.setObjectName("MutedLabel")
@@ -58,7 +70,7 @@ class LoginWindow(QWidget):
         username_label = QLabel("Username")
         username_label.setStyleSheet("font-weight: 600;")
         self.username_input = QLineEdit()
-        self.username_input.setPlaceholderText("Masukkan username (contoh: admin / kasir1)")
+        self.username_input.setPlaceholderText("Masukkan username akun Anda")
         self.username_input.returnPressed.connect(self._focus_password)
 
         password_label = QLabel("Password")
@@ -81,7 +93,7 @@ class LoginWindow(QWidget):
         hint_label.setObjectName("MutedLabel")
         hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        card_layout.addWidget(title_label)
+        card_layout.addWidget(self.title_label)
         card_layout.addWidget(subtitle_label)
         card_layout.addSpacing(4)
         card_layout.addWidget(self.error_label)

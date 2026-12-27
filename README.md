@@ -19,8 +19,8 @@ Aplikasi kasir (Point of Sale) dan manajemen inventaris **100% offline** untuk o
 1. Buka halaman **Releases** (atau tab **Actions → Build Windows Installer**) di repository GitHub ini.
 2. Unduh file **`KasirMinimarket-Setup.exe`** (atau **`KasirMinimarket-Windows-Portable.zip`**).
 3. Klik ganda `KasirMinimarket-Setup.exe` → **Next → Install → Finish**.
-4. Ikon **Kasir Minimarket** langsung muncul di Desktop — **tidak perlu install Python atau buka terminal sama sekali!**
-   - Lokasi default: `C:\KasirMinimarket\` (atau pilih `D:\KasirMinimarket\` saat instalasi agar database aman bila Windows di-install ulang).
+4. Ikon **Kasir Minimarket** langsung muncul di Desktop — **tidak perlu install Python atau hak Administrator!**
+   - Lokasi default: `%LOCALAPPDATA%\KasirMinimarket\` (bebas masalah izin tulis Windows 10/11). Anda juga bisa memilih `D:\KasirMinimarket\` saat instalasi.
 
 ### Pilihan B — Install dari Source Code *(Otomatis Install Python jika Belum Ada)*
 1. Unduh ZIP repository (`Code → Download ZIP`) lalu ekstrak ke **`D:\KasirMinimarket\`**.
@@ -43,24 +43,23 @@ Aplikasi kasir (Point of Sale) dan manajemen inventaris **100% offline** untuk o
    ```powershell
    python src/main.py
    ```
-   Database `data/supermarket.db` dan data contoh (produk biasa, barang curah, harga grosir, pelanggan) akan dibuat otomatis pada saat pertama kali dijalankan.
 
 ---
 
-## Akun Demo Bawaan
+## Instalasi Baru (100% Kosong & Pengaturan Awal)
 
-| Role | Username | Password | Hak Akses |
-| :--- | :--- | :--- | :--- |
-| **Admin / Pemilik** | `admin` | `admin123` | Penuh (POS, Master Produk & HPP, Inventaris/Restok, Piutang/Bon, Laporan & Backup) |
-| **Kasir** | `kasir1` | `kasir123` | Layar POS, lihat daftar produk (tanpa HPP), cetak struk, manajemen Piutang/Bon |
-
-> **Catatan:** Akun kasir bawaan di seed database memakai username `kasir1` (password `kasir123`). Segera ubah/tambah akun operasional toko sebelum digunakan secara live.
+Saat aplikasi dibuka untuk pertama kalinya:
+1. Database `data/supermarket.db` dibuat dalam keadaan **100% kosong** (belum ada barang, kategori, pelanggan, atau transaksi contoh).
+2. Muncul form **Pengaturan Awal** untuk mengisi **Nama Toko, Alamat, Telepon** dan membuat **Akun Admin Pertama** Anda sendiri.
+3. Setelah masuk sebagai Admin, Anda bisa langsung:
+   - Menambahkan barang manual atau **Import Excel (`.xlsx`) / CSV** di menu **Master Barang**.
+   - Menambahkan akun **Kasir**, mengubah profil toko, dan mengatur **Printer Thermal USB** langsung dari menu **Pengaturan** di dalam aplikasi (tanpa perlu mengedit kode).
 
 ---
 
 ## Mengaktifkan Mode Printer Thermal USB (`python-escpos`)
 
-Secara default, aplikasi berjalan dalam `mode="simulate"` sehingga setiap struk disimpan ke `data/receipts/{nomor_struk}.txt` untuk memudahkan pengujian tanpa printer fisik.
+Secara default, aplikasi berjalan dalam mode **Simulasi** sehingga setiap struk disimpan ke `data/receipts/{nomor_struk}.txt` untuk memudahkan pengujian tanpa printer fisik.
 
 ### 1. Cek Vendor ID (VID) & Product ID (PID) Printer di Windows
 - **Via Device Manager:**
@@ -74,22 +73,11 @@ Secara default, aplikasi berjalan dalam `mode="simulate"` sehingga setiap struk 
   ```
 - *(Opsional jika `python-escpos` kesulitan mengakses USB langsung di Windows)*: Pasang driver **WinUSB** untuk printer thermal menggunakan tool **Zadig** agar `pyusb` dapat berkomunikasi langsung dengan perangkat USB.
 
-### 2. Ubah Konfigurasi di `src/main.py`
-Buka `src/main.py` dan ubah dictionary `PRINTER_CONFIG`:
-```python
-PRINTER_CONFIG = {
-    "mode": "usb",
-    "paper_width": 58,       # 58 untuk kertas 58mm, atau 80 untuk kertas 80mm
-    "usb_vendor_id": 0x0416,  # Ganti dengan VID printer Anda
-    "usb_product_id": 0x5011, # Ganti dengan PID printer Anda
-    "store_info": {
-        "nama": "MINIMARKET BERKAH",
-        "alamat": "Jl. Raya Toko No. 1",
-        "telepon": "Telp: 0812-0000-0000",
-        "footer": "Terima kasih atas kunjungan Anda!",
-    },
-}
-```
+### 2. Aktifkan dari Menu Pengaturan di Dalam Aplikasi
+1. Login sebagai **Admin**, lalu buka menu **Pengaturan → 2. Printer Thermal & Suara**.
+2. Ubah **Mode Cetak Struk** menjadi **Printer Thermal USB Langsung (python-escpos)**.
+3. Pilih lebar kertas (`58mm` atau `80mm`), masukkan **USB Vendor ID** dan **USB Product ID** (misal `0x0416` dan `0x5011`).
+4. Klik **Simpan Pengaturan Printer**, lalu uji dengan tombol **Tes Cetak Struk Contoh**.
 
 ---
 
@@ -101,22 +89,23 @@ PRINTER_CONFIG = {
    ```
 2. Jalankan perintah build berikut dari folder root `minimarket-pos`:
    ```powershell
-   pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" src/main.py
+   pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-all openpyxl --collect-all escpos --collect-all usb src/main.py
    ```
 3. Hasil executable siap pakai berada di folder:
    ```text
    dist/KasirMinimarket/KasirMinimarket.exe
    ```
-4. Saat `KasirMinimarket.exe` dijalankan, folder `data/` (`supermarket.db` dan `receipts/`) akan dibuat otomatis di samping file `.exe` agar mudah di-backup ke flashdisk.
+4. Saat `KasirMinimarket.exe` dijalankan, folder `data/` (`supermarket.db`, `config.json`, `receipts/`, dan `sounds/`) akan dibuat otomatis di samping file `.exe` (atau otomatis beralih ke `%LOCALAPPDATA%\KasirMinimarket\data\` jika folder program bersifat read-only).
 
 ---
 
-## Pengujian CLI (Tanpa UI / Lingkungan Python Murni)
+## Pengujian Otomatis
 
-Seluruh fondasi database, logika grosir & curah, transaksi atomik, pelunasan bon, laporan, format struk thermal, dan backup SQLite dapat diuji di terminal tanpa PySide6:
+Seluruh fondasi database, logika grosir & curah, transaksi atomik, pelunasan bon, laporan, format struk thermal, import Excel/CSV, suara QRIS, serta simulasi fresh install kosong dapat diuji dengan perintah berikut:
 ```bash
 python -m unittest discover -s tests -v
 python test_phase2.py
 python test_phase5.py
 python test_phase6.py
+QT_QPA_PLATFORM=offscreen python test_empty_install.py
 ```

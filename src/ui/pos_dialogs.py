@@ -42,6 +42,7 @@ from src.ui.styles import (
     format_qty,
     format_rupiah,
 )
+from src.ui.widgets import FlexDoubleSpinBox
 
 
 class SearchProductDialog(QDialog):
@@ -201,7 +202,13 @@ class SearchProductDialog(QDialog):
 
         if results:
             self.table.selectRow(0)
-        self.count_label.setText(f"Ditemukan {len(results)} produk aktif.")
+            self.count_label.setText(f"Ditemukan {len(results)} produk aktif.")
+        elif keyword:
+            self.count_label.setText(f"Produk dengan kata kunci '{keyword}' tidak ditemukan.")
+        else:
+            self.count_label.setText(
+                "Belum ada produk aktif. Tambahkan barang terlebih dahulu di menu Master Barang atau Import Excel."
+            )
 
     def _confirm_selection(self) -> None:
         if not self._results:
@@ -285,7 +292,7 @@ class QuantityDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
 
-        self.qty_spin = QDoubleSpinBox()
+        self.qty_spin = FlexDoubleSpinBox()
         self.qty_spin.setMinimumHeight(40)
         spin_font = QFont()
         spin_font.setPointSize(14)
@@ -314,7 +321,7 @@ class QuantityDialog(QDialog):
             qty_prompt = f"Jumlah ({self.product['satuan']}):"
 
         self.qty_spin.valueChanged.connect(self._update_preview)
-        self.qty_spin.installEventFilter(self)
+        self.qty_spin.enter_pressed.connect(self.accept)
         form.addRow(qty_prompt, self.qty_spin)
         layout.addLayout(form)
 
@@ -339,15 +346,6 @@ class QuantityDialog(QDialog):
 
         self.qty_spin.setFocus()
         self.qty_spin.selectAll()
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self.qty_spin and event.type() == QEvent.Type.KeyPress:
-            key = event.key()  # type: ignore[attr-defined]
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self.qty_spin.interpretText()
-                self.accept()
-                return True
-        return super().eventFilter(watched, event)
 
     def _update_preview(self) -> None:
         qty = float(self.qty_spin.value())

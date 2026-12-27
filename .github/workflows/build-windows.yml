@@ -28,15 +28,18 @@ jobs:
           pip install pyinstaller
 
       - name: Run automated tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           python -m unittest discover -s tests -v
           python test_phase2.py
           python test_phase5.py
           python test_phase6.py
+          python test_empty_install.py
 
       - name: Build KasirMinimarket.exe (PyInstaller)
         run: |
-          pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-data escpos src/main.py
+          pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-all openpyxl --collect-all escpos --collect-all usb src/main.py
           Copy-Item README.md dist\KasirMinimarket\README.md -Force
 
       - name: Package Portable ZIP
@@ -70,12 +73,13 @@ jobs:
             ## Instalasi Mudah untuk Pengguna Windows (Tanpa Perlu Install Python!)
 
             Pilih salah satu file di bawah:
-            1. **`KasirMinimarket-Setup.exe`** *(Disarankan untuk orang awam)* — Klik ganda → Next → Install → Finish. Otomatis membuat ikon **Kasir Minimarket** di Desktop.
-            2. **`KasirMinimarket-Windows-Portable.zip`** — Ekstrak ke `D:\KasirMinimarket\`, lalu klik ganda `KasirMinimarket.exe`.
+            1. **`KasirMinimarket-Setup.exe`** *(Disarankan)* — Klik ganda → Next → Install → Finish. Otomatis membuat ikon **Kasir Minimarket** di Desktop tanpa perlu hak Administrator.
+            2. **`KasirMinimarket-Windows-Portable.zip`** — Ekstrak ke folder mana saja, lalu klik ganda `KasirMinimarket.exe`.
 
-            **Akun Login Bawaan:**
-            - Admin: `admin` / `admin123`
-            - Kasir: `kasir1` / `kasir123`
+            ### Instalasi Bersih & Kosong
+            - Saat pertama kali dibuka, database **100% kosong** (tanpa barang/pelanggan contoh).
+            - Anda akan langsung diarahkan ke **Pengaturan Awal** untuk mengisi Nama Toko dan membuat akun Admin pertama Anda.
+            - Pengaturan Toko, Printer Thermal (58mm/80mm USB), dan tambah akun Kasir kini dapat dilakukan langsung di menu **Pengaturan** di dalam aplikasi.
           files: |
             dist/installer/KasirMinimarket-Setup.exe
             dist/KasirMinimarket-Windows-Portable.zip

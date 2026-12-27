@@ -164,3 +164,34 @@ def get_top_products(
             (start_ts, end_ts, limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def list_transactions(
+    start_date: DateInput,
+    end_date: DateInput,
+    limit: int = 200,
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Mengambil daftar transaksi pada rentang tanggal untuk riwayat & cetak ulang struk."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit harus berupa bilangan bulat lebih besar dari 0.")
+
+    _, _, start_ts, end_ts = _normalize_date_bounds(start_date, end_date)
+    with closing(database.get_connection(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                t.*,
+                u.nama AS kasir_nama,
+                c.nama AS customer_nama
+            FROM transactions t
+            JOIN users u ON u.id = t.user_id
+            LEFT JOIN customers c ON c.id = t.customer_id
+            WHERE t.created_at BETWEEN ? AND ?
+            ORDER BY t.created_at DESC, t.id DESC
+            LIMIT ?;
+            """,
+            (start_ts, end_ts, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+

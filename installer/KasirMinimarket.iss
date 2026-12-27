@@ -2,7 +2,7 @@
 ; Orang awam cukup klik ganda Setup.exe -> Next -> Install -> Finish (TANPA perlu Python!)
 
 #define MyAppName "Kasir Minimarket"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Minimarket POS"
 #define MyAppExeName "KasirMinimarket.exe"
 
@@ -11,9 +11,9 @@ AppId={{8F54A3E1-9C24-4B8E-9A1B-63E4F120C901}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-; Dipasang di C:\KasirMinimarket (bukan Program Files) agar folder data\supermarket.db
-; dapat ditulis bebas tanpa meminta izin Administrator setiap transaksi.
-DefaultDirName=C:\KasirMinimarket
+; Dipasang di folder AppData lokal pengguna agar 100% bebas masalah izin tulis
+; untuk database SQLite, struk, suara QRIS, dan config.json tanpa perlu Run as Administrator.
+DefaultDirName={localappdata}\KasirMinimarket
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

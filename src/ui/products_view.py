@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -40,6 +41,7 @@ from src.ui.styles import (
     format_qty,
     format_rupiah,
 )
+from src.ui.widgets import FlexDoubleSpinBox
 
 
 class ProductDialog(QDialog):
@@ -48,15 +50,18 @@ class ProductDialog(QDialog):
     def __init__(
         self,
         product: Optional[dict] = None,
+        current_user: Optional[dict] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.product = product
+        self.current_user = current_user
         self.is_edit = product is not None
         self.setWindowTitle(
             f"Edit Produk — {product['nama']}" if self.is_edit else "Tambah Produk Baru"
         )
-        self.setMinimumSize(640, 620)
+        self.setMinimumSize(580, 460)
+        self.resize(650, 560)
         self._build_ui()
         self._load_categories()
         if self.is_edit:
@@ -66,23 +71,32 @@ class ProductDialog(QDialog):
 
     def _build_ui(self) -> None:
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(18, 18, 18, 18)
-        main_layout.setSpacing(12)
+        main_layout.setContentsMargins(14, 14, 14, 14)
+        main_layout.setSpacing(10)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        content_layout = QVBoxLayout(scroll_content)
+        content_layout.setContentsMargins(2, 2, 6, 2)
+        content_layout.setSpacing(10)
 
         # === Informasi Dasar Produk ===
         info_group = QGroupBox("Informasi Produk")
         form = QFormLayout(info_group)
-        form.setSpacing(10)
+        form.setSpacing(8)
 
         self.barcode_input = QLineEdit()
         self.barcode_input.setPlaceholderText("Scan atau ketik barcode / SKU (opsional)")
 
         self.nama_input = QLineEdit()
         self.nama_input.setPlaceholderText("Contoh: Mie Instan Goreng / Beras Premium Curah")
+        self.barcode_input.returnPressed.connect(self.nama_input.setFocus)
 
         cat_row = QHBoxLayout()
         self.category_combo = QComboBox()
         self.add_category_btn = QPushButton("+ Kategori")
+        self.add_category_btn.setAutoDefault(False)
         self.add_category_btn.setFixedWidth(100)
         self.add_category_btn.clicked.connect(self._handle_add_category)
         cat_row.addWidget(self.category_combo, 1)
@@ -97,24 +111,24 @@ class ProductDialog(QDialog):
         )
         self.is_curah_checkbox.toggled.connect(self._on_curah_toggled)
 
-        self.harga_beli_spin = QDoubleSpinBox()
+        self.harga_beli_spin = FlexDoubleSpinBox()
         self.harga_beli_spin.setRange(0.0, 100_000_000.0)
         self.harga_beli_spin.setDecimals(0)
         self.harga_beli_spin.setSingleStep(500.0)
         self.harga_beli_spin.setPrefix("Rp ")
         self.harga_beli_spin.setGroupSeparatorShown(True)
 
-        self.harga_jual_spin = QDoubleSpinBox()
+        self.harga_jual_spin = FlexDoubleSpinBox()
         self.harga_jual_spin.setRange(0.0, 100_000_000.0)
         self.harga_jual_spin.setDecimals(0)
         self.harga_jual_spin.setSingleStep(500.0)
         self.harga_jual_spin.setPrefix("Rp ")
         self.harga_jual_spin.setGroupSeparatorShown(True)
 
-        self.stok_spin = QDoubleSpinBox()
+        self.stok_spin = FlexDoubleSpinBox()
         self.stok_spin.setRange(0.0, 1_000_000.0)
 
-        self.stok_min_spin = QDoubleSpinBox()
+        self.stok_min_spin = FlexDoubleSpinBox()
         self.stok_min_spin.setRange(0.0, 1_000_000.0)
         self.stok_min_spin.setValue(5.0)
 
@@ -136,7 +150,7 @@ class ProductDialog(QDialog):
             self.stok_spin.setEnabled(False)
             stok_note = QLabel(
                 "Catatan: Perubahan stok produk yang sudah ada dilakukan melalui menu "
-                "Inventaris & Stok agar tercatat di riwayat mutasi."
+                "Stok / Restok agar tercatat di riwayat mutasi."
             )
             stok_note.setObjectName("MutedLabel")
             stok_note.setWordWrap(True)
@@ -144,7 +158,7 @@ class ProductDialog(QDialog):
         form.addRow("Stok Minimum Alert:", self.stok_min_spin)
         form.addRow("", self.is_active_checkbox)
 
-        main_layout.addWidget(info_group)
+        content_layout.addWidget(info_group)
 
         # === Harga Grosir / Bertingkat ===
         tier_group = QGroupBox("Harga Grosir / Bertingkat (Opsional)")
@@ -161,8 +175,10 @@ class ProductDialog(QDialog):
 
         tier_actions = QHBoxLayout()
         self.add_tier_btn = QPushButton("+ Tambah Tier Grosir")
+        self.add_tier_btn.setAutoDefault(False)
         self.add_tier_btn.clicked.connect(lambda: self._add_tier_row())
         self.remove_tier_btn = QPushButton("Hapus Tier Terpilih")
+        self.remove_tier_btn.setAutoDefault(False)
         self.remove_tier_btn.setObjectName("DangerButton")
         self.remove_tier_btn.clicked.connect(self._remove_selected_tier)
         tier_actions.addWidget(self.add_tier_btn)
@@ -181,18 +197,22 @@ class ProductDialog(QDialog):
         self.tiers_table.verticalHeader().setVisible(False)
         self.tiers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tiers_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tiers_table.setMinimumHeight(130)
+        self.tiers_table.setMinimumHeight(110)
         tier_layout.addWidget(self.tiers_table)
 
-        main_layout.addWidget(tier_group, 1)
+        content_layout.addWidget(tier_group, 1)
+        scroll.setWidget(scroll_content)
+        main_layout.addWidget(scroll, 1)
 
-        # === Tombol Aksi Dialog ===
+        # === Tombol Aksi Dialog (Selalu Terlihat di Bawah) ===
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self.reject)
         self.save_btn = QPushButton("Simpan Produk")
         self.save_btn.setObjectName("PrimaryButton")
+        self.save_btn.setAutoDefault(False)
         self.save_btn.setMinimumWidth(140)
         self.save_btn.clicked.connect(self._handle_save)
         btn_row.addWidget(self.cancel_btn)
@@ -256,13 +276,13 @@ class ProductDialog(QDialog):
         self.tiers_table.insertRow(row)
 
         is_curah = self.is_curah_checkbox.isChecked()
-        qty_spin = QDoubleSpinBox()
+        qty_spin = FlexDoubleSpinBox()
         qty_spin.setRange(0.01 if is_curah else 1.0, 1_000_000.0)
         qty_spin.setDecimals(3 if is_curah else 0)
         qty_spin.setSingleStep(0.5 if is_curah else 1.0)
         qty_spin.setValue(float(min_qty))
 
-        price_spin = QDoubleSpinBox()
+        price_spin = FlexDoubleSpinBox()
         price_spin.setRange(0.0, 100_000_000.0)
         price_spin.setDecimals(0)
         price_spin.setSingleStep(100.0)
@@ -377,6 +397,11 @@ class ProductDialog(QDialog):
                     is_active=is_active,
                 )
             else:
+                init_uid = (
+                    int(self.current_user["id"])
+                    if self.current_user is not None and "id" in self.current_user
+                    else None
+                )
                 saved = product_repo.create_product(
                     nama=nama,
                     barcode=barcode,
@@ -388,6 +413,7 @@ class ProductDialog(QDialog):
                     stok=float(self.stok_spin.value()),
                     stok_minimum=stok_min,
                     is_active=is_active,
+                    initial_stock_user_id=init_uid,
                 )
 
             product_repo.set_product_tiers(int(saved["id"]), tiers)
@@ -689,6 +715,10 @@ class ProductsView(QWidget):
         self.edit_btn = QPushButton("Edit Produk / Grosir")
         self.edit_btn.clicked.connect(self._open_edit_dialog)
 
+        self.delete_btn = QPushButton("Hapus / Nonaktifkan")
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.clicked.connect(self._handle_delete_product)
+
         self.import_excel_btn = QPushButton("Import Excel / CSV")
         self.import_excel_btn.setObjectName("SuccessButton")
         self.import_excel_btn.clicked.connect(self._open_import_dialog)
@@ -699,6 +729,7 @@ class ProductsView(QWidget):
         if self.is_admin:
             header_row.addWidget(self.add_btn)
             header_row.addWidget(self.edit_btn)
+            header_row.addWidget(self.delete_btn)
             header_row.addWidget(self.import_excel_btn)
         header_row.addWidget(self.refresh_btn)
         layout.addLayout(header_row)
@@ -941,7 +972,14 @@ class ProductsView(QWidget):
                 self.table.setItem(row_idx, col_idx, item)
             self.table.setRowHeight(row_idx, 34)
 
-        self.summary_label.setText(f"Menampilkan {len(filtered)} produk.")
+        if filtered:
+            self.summary_label.setText(f"Menampilkan {len(filtered)} produk.")
+        elif keyword or selected_cat is not None or low_only:
+            self.summary_label.setText("Tidak ada produk yang cocok dengan filter pencarian.")
+        else:
+            self.summary_label.setText(
+                "Belum ada produk. Klik '+ Tambah Produk' atau 'Import Excel / CSV' untuk mulai mengisi barang."
+            )
 
     def _get_selected_product(self) -> Optional[dict]:
         row = self.table.currentRow()
@@ -952,7 +990,11 @@ class ProductsView(QWidget):
     def _open_add_dialog(self) -> None:
         if not self.is_admin:
             return
-        dialog = ProductDialog(product=None, parent=self)
+        dialog = ProductDialog(
+            product=None,
+            current_user=self.current_user,
+            parent=self,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_data()
             self.products_changed.emit()
@@ -972,10 +1014,50 @@ class ProductsView(QWidget):
         if fresh is None:
             self.refresh_data()
             return
-        dialog = ProductDialog(product=fresh, parent=self)
+        dialog = ProductDialog(
+            product=fresh,
+            current_user=self.current_user,
+            parent=self,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_data()
             self.products_changed.emit()
+
+    def _handle_delete_product(self) -> None:
+        if not self.is_admin:
+            return
+        selected = self._get_selected_product()
+        if selected is None:
+            QMessageBox.information(
+                self,
+                "Pilih Produk",
+                "Pilih salah satu produk pada tabel terlebih dahulu untuk dihapus/dinonaktifkan.",
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Hapus / Nonaktifkan Produk?",
+            (
+                f"Hapus produk '{selected['nama']}'?\n\n"
+                "• Jika belum pernah terjual: produk akan dihapus permanen.\n"
+                "• Jika sudah ada riwayat transaksi: produk akan dinonaktifkan agar laporan tetap aman."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            res = product_repo.delete_or_deactivate_product(int(selected["id"]))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Gagal Menghapus", str(exc))
+            return
+
+        self.refresh_data()
+        self.products_changed.emit()
+        QMessageBox.information(self, "Produk Diperbarui", res["message"])
 
     def _open_import_dialog(self) -> None:
         if not self.is_admin:

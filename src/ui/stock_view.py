@@ -37,6 +37,7 @@ from src.ui.styles import (
     format_qty,
     format_rupiah,
 )
+from src.ui.widgets import FlexDoubleSpinBox
 
 
 class StockView(QWidget):
@@ -54,8 +55,8 @@ class StockView(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
         # === Header ===
         header_row = QHBoxLayout()
@@ -79,7 +80,7 @@ class StockView(QWidget):
         # === Form Restok / Mutasi Stok ===
         form_group = QGroupBox("Form Restok & Penyesuaian Stok")
         form_layout = QFormLayout(form_group)
-        form_layout.setSpacing(10)
+        form_layout.setSpacing(8)
 
         scan_row = QHBoxLayout()
         self.barcode_input = QLineEdit()
@@ -107,14 +108,14 @@ class StockView(QWidget):
         self.tipe_combo.currentIndexChanged.connect(self._on_tipe_changed)
 
         self.qty_label = QLabel("Jumlah Masuk (Qty) *:")
-        self.qty_spin = QDoubleSpinBox()
+        self.qty_spin = FlexDoubleSpinBox()
         self.qty_spin.setRange(0.0, 1_000_000.0)
         self.qty_spin.setValue(1.0)
 
         hpp_row = QHBoxLayout()
         self.update_hpp_cb = QCheckBox("Perbarui HPP (Harga Beli Baru):")
         self.update_hpp_cb.toggled.connect(self._on_update_hpp_toggled)
-        self.new_hpp_spin = QDoubleSpinBox()
+        self.new_hpp_spin = FlexDoubleSpinBox()
         self.new_hpp_spin.setRange(0.0, 100_000_000.0)
         self.new_hpp_spin.setDecimals(0)
         self.new_hpp_spin.setSingleStep(500.0)
@@ -132,7 +133,7 @@ class StockView(QWidget):
         submit_row = QHBoxLayout()
         self.submit_btn = QPushButton("Simpan Mutasi Stok")
         self.submit_btn.setObjectName("SuccessButton")
-        self.submit_btn.setMinimumHeight(36)
+        self.submit_btn.setMinimumHeight(34)
         self.submit_btn.setMinimumWidth(180)
         self.submit_btn.clicked.connect(self._handle_submit)
         submit_row.addWidget(self.submit_btn)
@@ -296,8 +297,18 @@ class StockView(QWidget):
 
     def _on_product_changed(self) -> None:
         prod = self._current_product()
-        if prod is None:
-            self.product_info_label.setText("Belum ada produk aktif.")
+        has_prod = prod is not None
+        self.submit_btn.setEnabled(has_prod)
+        self.qty_spin.setEnabled(has_prod)
+        self.tipe_combo.setEnabled(has_prod)
+        self.keterangan_input.setEnabled(has_prod)
+        if not has_prod:
+            self.update_hpp_cb.setChecked(False)
+            self.update_hpp_cb.setEnabled(False)
+            self.new_hpp_spin.setEnabled(False)
+            self.product_info_label.setText(
+                "Belum ada produk aktif. Tambahkan barang terlebih dahulu di menu Master Barang atau Import Excel."
+            )
             return
 
         is_curah = int(prod["is_curah"]) == 1
