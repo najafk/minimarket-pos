@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import product_repo
+from src.ui.pos_dialogs import SearchProductDialog
 from src.ui.styles import (
     COLOR_MOVE_KELUAR_FG,
     COLOR_MOVE_MASUK_FG,
@@ -38,6 +40,9 @@ from src.ui.styles import (
     format_rupiah,
 )
 from src.ui.widgets import FlexDoubleSpinBox
+
+_MAX_COMBO_PRODUCTS = 200
+_MAX_LOW_STOCK_ROWS = 200
 
 
 class StockView(QWidget):
@@ -89,10 +94,13 @@ class StockView(QWidget):
         )
         self.barcode_input.returnPressed.connect(self._handle_barcode_lookup)
         self.find_btn = QPushButton("Cari")
-        self.find_btn.setFixedWidth(90)
+        self.find_btn.setFixedWidth(80)
         self.find_btn.clicked.connect(self._handle_barcode_lookup)
+        self.browse_product_btn = QPushButton("Pilih dari Daftar...")
+        self.browse_product_btn.clicked.connect(self._open_product_picker)
         scan_row.addWidget(self.barcode_input, 1)
         scan_row.addWidget(self.find_btn)
+        scan_row.addWidget(self.browse_product_btn)
 
         self.product_combo = QComboBox()
         self.product_combo.currentIndexChanged.connect(self._on_product_changed)
@@ -182,13 +190,16 @@ class StockView(QWidget):
         )
         self.low_stock_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.low_stock_table.verticalHeader().setVisible(False)
+        self.low_stock_table.verticalHeader().setDefaultSectionSize(30)
         self.low_stock_table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.Stretch
         )
-        for col in (0, 2, 3, 4, 5, 6):
+        low_widths = {0: 120, 2: 120, 3: 65, 4: 75, 5: 75, 6: 82}
+        for col, width in low_widths.items():
             self.low_stock_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.low_stock_table.setColumnWidth(col, width)
         self.low_stock_table.doubleClicked.connect(self._select_low_stock_product)
         low_layout.addWidget(self.low_stock_table, 1)
 
@@ -224,35 +235,58 @@ class StockView(QWidget):
         )
         self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.history_table.verticalHeader().setVisible(False)
+        self.history_table.verticalHeader().setDefaultSectionSize(30)
         self.history_table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch
         )
         self.history_table.horizontalHeader().setSectionResizeMode(
             5, QHeaderView.ResizeMode.Stretch
         )
-        for col in (0, 1, 3, 4, 6):
+        hist_widths = {0: 138, 1: 115, 3: 75, 4: 90, 6: 105}
+        for col, width in hist_widths.items():
             self.history_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.history_table.setColumnWidth(col, width)
         history_layout.addWidget(self.history_table, 1)
 
         self.tabs.addTab(low_tab, "Alert Stok Menipis")
         self.tabs.addTab(history_tab, "Riwayat Mutasi Stok")
         layout.addWidget(self.tabs, 1)
 
+    @staticmethod
+    def _format_combo_label(prod: dict) -> str:
+        barcode = prod.get("barcode") or "-"
+        stok_str = format_qty(prod["stok"], prod["is_curah"])
+        return f"{prod['nama']} [{barcode}] — Stok: {stok_str} {prod['satuan']}"
+
+    def _select_or_add_product_in_combo(self, product: dict) -> None:
+        pid = int(product["id"])
+        self._products_cache[pid] = product
+        idx = self.product_combo.findData(pid)
+        if idx < 0:
+            self.product_combo.addItem(self._format_combo_label(product), pid)
+            idx = self.product_combo.count() - 1
+        else:
+            self.product_combo.setItemText(idx, self._format_combo_label(product))
+        self.product_combo.setCurrentIndex(idx)
+
     def refresh_data(self) -> None:
-        """Memuat ulang daftar produk, alert stok menipis, dan riwayat mutasi."""
+        """Memuat ulang daftar produk (dibatasi agar cepat), alert stok menipis, dan riwayat mutasi."""
         selected_pid = self.product_combo.currentData()
-        products = product_repo.list_products(active_only=True)
+        products = product_repo.list_products(active_only=True, limit=_MAX_COMBO_PRODUCTS)
         self._products_cache = {int(p["id"]): p for p in products}
+
+        if selected_pid is not None and int(selected_pid) not in self._products_cache:
+            fresh_selected = product_repo.get_product(int(selected_pid))
+            if fresh_selected is not None and int(fresh_selected.get("is_active", 1)) == 1:
+                products.insert(0, fresh_selected)
+                self._products_cache[int(fresh_selected["id"])] = fresh_selected
 
         self.product_combo.blockSignals(True)
         self.product_combo.clear()
         for prod in products:
-            barcode = prod.get("barcode") or "-"
-            stok_str = format_qty(prod["stok"], prod["is_curah"])
-            label = f"{prod['nama']} [{barcode}] — Stok: {stok_str} {prod['satuan']}"
-            self.product_combo.addItem(label, int(prod["id"]))
+            self.product_combo.addItem(self._format_combo_label(prod), int(prod["id"]))
         if selected_pid is not None:
             idx = self.product_combo.findData(selected_pid)
             if idx >= 0:
@@ -270,9 +304,22 @@ class StockView(QWidget):
             return None
         return self._products_cache.get(int(pid))
 
+    def _open_product_picker(self) -> None:
+        dialog = SearchProductDialog(
+            initial_keyword=self.barcode_input.text().strip(),
+            parent=self,
+            allow_out_of_stock=True,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_product is not None:
+            self._select_or_add_product_in_combo(dialog.selected_product)
+            self.barcode_input.clear()
+            self.qty_spin.setFocus()
+            self.qty_spin.selectAll()
+
     def _handle_barcode_lookup(self) -> None:
         keyword = self.barcode_input.text().strip()
         if not keyword:
+            self._open_product_picker()
             return
         product = product_repo.get_by_barcode(keyword, active_only=True)
         if product is None:
@@ -288,11 +335,9 @@ class StockView(QWidget):
             self.barcode_input.selectAll()
             return
 
-        idx = self.product_combo.findData(int(product["id"]))
-        if idx >= 0:
-            self.product_combo.setCurrentIndex(idx)
-            self.qty_spin.setFocus()
-            self.qty_spin.selectAll()
+        self._select_or_add_product_in_combo(product)
+        self.qty_spin.setFocus()
+        self.qty_spin.selectAll()
         self.barcode_input.clear()
 
     def _on_product_changed(self) -> None:
@@ -307,7 +352,7 @@ class StockView(QWidget):
             self.update_hpp_cb.setEnabled(False)
             self.new_hpp_spin.setEnabled(False)
             self.product_info_label.setText(
-                "Belum ada produk aktif. Tambahkan barang terlebih dahulu di menu Master Barang atau Import Excel."
+                "Belum ada produk aktif. Tambahkan barang terlebih dahulu di menu Master Barang atau Import Excel/PDF."
             )
             return
 
@@ -405,47 +450,60 @@ class StockView(QWidget):
         )
 
     def _load_low_stock_table(self) -> None:
-        rows = product_repo.get_low_stock_products()
+        summary = product_repo.get_low_stock_summary(sample_limit=1)
+        total_low = int(summary["low_count"])
+        rows = product_repo.get_low_stock_products(limit=_MAX_LOW_STOCK_ROWS)
         self._low_stock_rows = rows
-        self.tabs.setTabText(0, f"Alert Stok Menipis ({len(rows)})")
-        self.low_stock_table.setRowCount(len(rows))
+        self.tabs.setTabText(0, f"Alert Stok Menipis ({total_low:,})")
+        if total_low > len(rows):
+            self.low_stock_info.setText(
+                f"Menampilkan {len(rows):,} prioritas teratas dari {total_low:,} produk stok ≤ minimum. "
+                "Gunakan 'Scan / Cari Cepat' atau 'Pilih dari Daftar...' untuk produk lainnya."
+            )
+        else:
+            self.low_stock_info.setText("Daftar produk aktif dengan stok ≤ stok minimum.")
 
         bold_font = QFont()
         bold_font.setBold(True)
+        bg_out, fg_out = QColor(COLOR_STOCK_OUT_BG), QColor(COLOR_STOCK_OUT_FG)
+        bg_low, fg_low = QColor(COLOR_STOCK_LOW_BG), QColor(COLOR_STOCK_LOW_FG)
 
-        for idx, prod in enumerate(rows):
-            stok = float(prod["stok"])
-            stok_min = float(prod["stok_minimum"])
-            is_curah = int(prod["is_curah"])
-            is_out = stok <= 0
+        self.low_stock_table.setUpdatesEnabled(False)
+        try:
+            self.low_stock_table.setRowCount(len(rows))
+            for idx, prod in enumerate(rows):
+                stok = float(prod["stok"])
+                stok_min = float(prod["stok_minimum"])
+                is_curah = int(prod["is_curah"])
+                is_out = stok <= 0
 
-            bg = QColor(COLOR_STOCK_OUT_BG if is_out else COLOR_STOCK_LOW_BG)
-            fg = QColor(COLOR_STOCK_OUT_FG if is_out else COLOR_STOCK_LOW_FG)
-            status = "HABIS" if is_out else "MENIPIS"
+                bg, fg = (bg_out, fg_out) if is_out else (bg_low, fg_low)
+                status = "HABIS" if is_out else "MENIPIS"
 
-            values = [
-                prod.get("barcode") or "-",
-                prod["nama"],
-                prod.get("nama_kategori") or "-",
-                prod["satuan"],
-                format_qty(stok, is_curah),
-                format_qty(stok_min, is_curah),
-                status,
-            ]
-            for col_idx, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if col_idx in (4, 5):
-                    item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                elif col_idx in (3, 6):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if col_idx in (4, 6):
-                    item.setFont(bold_font)
-                item.setBackground(bg)
-                item.setForeground(fg)
-                self.low_stock_table.setItem(idx, col_idx, item)
-            self.low_stock_table.setRowHeight(idx, 32)
+                values = (
+                    prod.get("barcode") or "-",
+                    prod["nama"],
+                    prod.get("nama_kategori") or "-",
+                    prod["satuan"],
+                    format_qty(stok, is_curah),
+                    format_qty(stok_min, is_curah),
+                    status,
+                )
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx in (4, 5):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    elif col_idx in (3, 6):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if col_idx in (4, 6):
+                        item.setFont(bold_font)
+                    item.setBackground(bg)
+                    item.setForeground(fg)
+                    self.low_stock_table.setItem(idx, col_idx, item)
+        finally:
+            self.low_stock_table.setUpdatesEnabled(True)
 
     def _select_low_stock_product(self) -> None:
         row = self.low_stock_table.currentRow()
@@ -457,14 +515,12 @@ class StockView(QWidget):
             )
             return
         prod = self._low_stock_rows[row]
-        idx = self.product_combo.findData(int(prod["id"]))
-        if idx >= 0:
-            self.product_combo.setCurrentIndex(idx)
-            masuk_idx = self.tipe_combo.findData("masuk")
-            if masuk_idx >= 0:
-                self.tipe_combo.setCurrentIndex(masuk_idx)
-            self.qty_spin.setFocus()
-            self.qty_spin.selectAll()
+        self._select_or_add_product_in_combo(prod)
+        masuk_idx = self.tipe_combo.findData("masuk")
+        if masuk_idx >= 0:
+            self.tipe_combo.setCurrentIndex(masuk_idx)
+        self.qty_spin.setFocus()
+        self.qty_spin.selectAll()
 
     def _load_history_table(self) -> None:
         selected_tipe = self.history_tipe_filter.currentData()

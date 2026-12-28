@@ -125,6 +125,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_products_nama ON products(nama);",
+    "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);",
+    "CREATE INDEX IF NOT EXISTS idx_products_active_nama ON products(is_active, nama);",
+    "CREATE INDEX IF NOT EXISTS idx_products_active_stok ON products(is_active, stok, stok_minimum);",
     "CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id);",
     "CREATE INDEX IF NOT EXISTS idx_product_tiers_product_id ON product_tiers(product_id);",
     "CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);",
@@ -132,18 +135,26 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_transaction_items_transaction_id ON transaction_items(transaction_id);",
     "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer_id ON debt_payments(customer_id);",
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id);",
+    "CREATE INDEX IF NOT EXISTS idx_stock_movements_created_at ON stock_movements(created_at DESC);",
 )
 
 
 def get_connection(db_path: Optional[Union[str, Path]] = None) -> sqlite3.Connection:
-    """Membuka koneksi SQLite dengan row_factory sqlite3.Row dan foreign_keys aktif."""
+    """Membuka koneksi SQLite dengan row_factory sqlite3.Row, WAL, & foreign_keys aktif."""
     target: Union[str, Path] = DB_PATH if db_path is None else db_path
-    if str(target) != ":memory:":
+    is_memory = str(target) == ":memory:"
+    if not is_memory:
         Path(target).parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -16000;")
+    if not is_memory:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
     return conn
 
 

@@ -2,10 +2,11 @@
 
 from pathlib import Path
 import sqlite3
-from typing import Optional
+import threading
+from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTableWidget,
@@ -435,18 +437,56 @@ class ProductDialog(QDialog):
         self.accept()
 
 
+class _ImportWorkerThread(QThread):
+    """Worker thread background untuk membaca file besar & menyimpan ke SQLite tanpa freeze UI."""
+
+    progress = Signal(int, int, str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, task_fn: Callable, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._task_fn = task_fn
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def run(self) -> None:
+        def _report(current: int, total: int, message: str) -> None:
+            self.progress.emit(int(current), int(total), str(message))
+
+        try:
+            result = self._task_fn(_report, self.is_cancelled)
+        except excel_import_service.ImportCancelledError:
+            self.cancelled.emit()
+        except Exception as exc:  # pragma: no cover
+            self.failed.emit(str(exc))
+        else:
+            if self.is_cancelled():
+                self.cancelled.emit()
+            else:
+                self.succeeded.emit(result)
+
+
 class ImportExcelDialog(QDialog):
-    """Dialog Import Data Barang dari Excel (.xlsx), CSV (.csv), atau PDF (.pdf) dengan pratinjau."""
+    """Dialog Import Data Barang dari Excel (.xlsx), CSV (.csv), atau PDF (.pdf) secara non-blocking."""
 
     def __init__(self, current_user: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.current_user = current_user
         self._selected_file: Optional[Path] = None
+        self._parsed_payload: Optional[dict] = None
         self._parsed_rows: list[dict] = []
+        self._worker: Optional[_ImportWorkerThread] = None
         self.import_summary: Optional[dict] = None
 
         self.setWindowTitle("Import Data Barang dari Excel (.xlsx) / CSV / PDF")
-        self.setMinimumSize(820, 520)
+        self.setMinimumSize(820, 540)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -495,6 +535,12 @@ class ImportExcelDialog(QDialog):
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMinimumHeight(18)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
         self.preview_table = QTableWidget(0, 9)
         self.preview_table.setHorizontalHeaderLabels(
             [
@@ -516,10 +562,12 @@ class ImportExcelDialog(QDialog):
         self.preview_table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch
         )
-        for col in (0, 1, 3, 4, 5, 6, 7, 8):
+        preview_widths = {0: 55, 1: 115, 3: 105, 4: 65, 5: 65, 6: 90, 7: 95, 8: 120}
+        for col, width in preview_widths.items():
             self.preview_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.preview_table.setColumnWidth(col, width)
         layout.addWidget(self.preview_table, 1)
 
         btn_row = QHBoxLayout()
@@ -530,7 +578,7 @@ class ImportExcelDialog(QDialog):
         btn_row.addStretch(1)
 
         self.cancel_btn = QPushButton("Batal")
-        self.cancel_btn.clicked.connect(self.reject)
+        self.cancel_btn.clicked.connect(self._handle_cancel_or_close)
 
         self.import_btn = QPushButton("Mulai Import ke Database")
         self.import_btn.setObjectName("SuccessButton")
@@ -540,6 +588,52 @@ class ImportExcelDialog(QDialog):
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.import_btn)
         layout.addLayout(btn_row)
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self.browse_btn.setEnabled(not busy)
+        self.template_btn.setEnabled(not busy)
+        self.dup_combo.setEnabled(not busy)
+        if busy:
+            self.import_btn.setEnabled(False)
+            self.export_xlsx_btn.setEnabled(False)
+            self.cancel_btn.setText("Batalkan Proses")
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setVisible(True)
+            if message:
+                self.status_label.setText(message)
+        else:
+            self.cancel_btn.setText("Batal")
+            self.progress_bar.setVisible(False)
+            has_rows = len(self._parsed_rows) > 0
+            self.import_btn.setEnabled(has_rows)
+            self.export_xlsx_btn.setEnabled(has_rows)
+
+    def _on_worker_progress(self, current: int, total: int, message: str) -> None:
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(min(current, total))
+        else:
+            self.progress_bar.setRange(0, 0)
+        if message:
+            self.status_label.setText(message)
+
+    def _stop_running_worker(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(5000)
+        self._worker = None
+
+    def _handle_cancel_or_close(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self.status_label.setText("Membatalkan proses, mohon tunggu...")
+            self.cancel_btn.setEnabled(False)
+            return
+        self.reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._stop_running_worker()
+        super().closeEvent(event)
 
     def _browse_file(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -552,70 +646,113 @@ class ImportExcelDialog(QDialog):
             return
         self.load_file_preview(file_path)
 
-    def load_file_preview(self, file_path: str | Path) -> None:
+    def load_file_preview(self, file_path: str | Path, synchronous: bool = False) -> None:
         path = Path(file_path)
         self._selected_file = path
+        self._parsed_payload = None
         self._parsed_rows = []
         self.file_input.setText(str(path))
-        try:
-            parsed = excel_import_service.parse_excel_or_csv(path)
-        except Exception as exc:
-            self.preview_table.setRowCount(0)
-            self.import_btn.setEnabled(False)
-            self.export_xlsx_btn.setEnabled(False)
-            self.status_label.setText(f"Gagal membaca file: {exc}")
-            QMessageBox.warning(self, "Gagal Membaca File", str(exc))
+        self.preview_table.setRowCount(0)
+
+        if synchronous:
+            try:
+                parsed = excel_import_service.parse_excel_or_csv(path)
+            except Exception as exc:
+                self._on_parse_failed(str(exc))
+                return
+            self._on_parse_succeeded(parsed)
             return
 
-        rows = parsed["rows"]
+        self._stop_running_worker()
+        self._set_busy(True, f"Membaca file '{path.name}', mohon tunggu...")
+        worker = _ImportWorkerThread(
+            lambda report, cancel_chk: excel_import_service.parse_excel_or_csv(
+                path,
+                progress_callback=report,
+                cancel_check=cancel_chk,
+            ),
+            parent=self,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.succeeded.connect(self._on_parse_succeeded)
+        worker.failed.connect(self._on_parse_failed)
+        worker.cancelled.connect(self._on_worker_cancelled)
+        self._worker = worker
+        worker.start()
+
+    def _on_parse_succeeded(self, parsed: object) -> None:
+        self._worker = None
+        self.cancel_btn.setEnabled(True)
+        payload = parsed if isinstance(parsed, dict) else {"rows": [], "errors": [], "detected_columns": []}
+        self._parsed_payload = payload
+        rows = payload["rows"]
         self._parsed_rows = rows
-        errors = parsed["errors"]
-        cols = ", ".join(parsed["detected_columns"])
+        errors = payload["errors"]
+        cols = ", ".join(payload["detected_columns"])
         self.status_label.setText(
-            f"Terdeteksi {len(rows)} baris valid, {len(errors)} baris bermasalah. "
+            f"Terdeteksi {len(rows):,} baris valid, {len(errors):,} baris bermasalah. "
             f"Kolom terbaca: {cols}."
+            + (" (Pratinjau menampilkan 50 baris pertama)" if len(rows) > 50 else "")
         )
 
-        preview_rows = rows[:25]
-        self.preview_table.setRowCount(len(preview_rows))
-        for idx, item in enumerate(preview_rows):
-            tier_text = (
-                " | ".join(
-                    f"≥{format_qty(mq, item['is_curah'])}:{format_rupiah(hp)}"
-                    for mq, hp in item["tiers"]
-                )
-                if item["tiers"]
-                else "-"
-            )
-            stok_grosir = (
-                f"{format_qty(item['stok'], item['is_curah'])}"
-                + (f" ({tier_text})" if item["tiers"] else "")
-            )
-            values = [
-                str(item["row_number"]),
-                item["barcode"] or "-",
-                item["nama"],
-                item["kategori"] or "-",
-                item["satuan"],
-                "Curah" if item["is_curah"] else "Satuan",
-                format_rupiah(item["harga_beli"]),
-                format_rupiah(item["harga_jual"]),
-                stok_grosir,
-            ]
-            for col_idx, val in enumerate(values):
-                cell = QTableWidgetItem(val)
-                if col_idx in (6, 7):
-                    cell.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        preview_rows = rows[:50]
+        self.preview_table.setUpdatesEnabled(False)
+        try:
+            self.preview_table.setRowCount(len(preview_rows))
+            for idx, item in enumerate(preview_rows):
+                tier_text = (
+                    " | ".join(
+                        f"≥{format_qty(mq, item['is_curah'])}:{format_rupiah(hp)}"
+                        for mq, hp in item["tiers"]
                     )
-                elif col_idx in (0, 4, 5):
-                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.preview_table.setItem(idx, col_idx, cell)
-            self.preview_table.setRowHeight(idx, 30)
+                    if item["tiers"]
+                    else "-"
+                )
+                stok_grosir = (
+                    f"{format_qty(item['stok'], item['is_curah'])}"
+                    + (f" ({tier_text})" if item["tiers"] else "")
+                )
+                values = [
+                    str(item["row_number"]),
+                    item["barcode"] or "-",
+                    item["nama"],
+                    item["kategori"] or "-",
+                    item["satuan"],
+                    "Curah" if item["is_curah"] else "Satuan",
+                    format_rupiah(item["harga_beli"]),
+                    format_rupiah(item["harga_jual"]),
+                    stok_grosir,
+                ]
+                for col_idx, val in enumerate(values):
+                    cell = QTableWidgetItem(val)
+                    if col_idx in (6, 7):
+                        cell.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    elif col_idx in (0, 4, 5):
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.preview_table.setItem(idx, col_idx, cell)
+                self.preview_table.setRowHeight(idx, 28)
+        finally:
+            self.preview_table.setUpdatesEnabled(True)
 
-        has_rows = len(rows) > 0
-        self.import_btn.setEnabled(has_rows)
-        self.export_xlsx_btn.setEnabled(has_rows)
+        self._set_busy(False)
+
+    def _on_parse_failed(self, error_msg: str) -> None:
+        self._worker = None
+        self.cancel_btn.setEnabled(True)
+        self._parsed_payload = None
+        self._parsed_rows = []
+        self.preview_table.setRowCount(0)
+        self._set_busy(False)
+        self.status_label.setText(f"Gagal membaca file: {error_msg}")
+        QMessageBox.warning(self, "Gagal Membaca File", error_msg)
+
+    def _on_worker_cancelled(self) -> None:
+        self._worker = None
+        self.cancel_btn.setEnabled(True)
+        self._set_busy(False)
+        self.status_label.setText("Proses dibatalkan oleh pengguna.")
 
     def _export_preview_to_excel(self) -> None:
         if not self._parsed_rows:
@@ -641,7 +778,7 @@ class ImportExcelDialog(QDialog):
             self,
             "Berhasil Disimpan ke Excel",
             (
-                f"{len(self._parsed_rows)} baris produk berhasil disimpan ke:\n{saved}\n\n"
+                f"{len(self._parsed_rows):,} baris produk berhasil disimpan ke:\n{saved}\n\n"
                 "Anda dapat membuka file tersebut di Excel untuk merapikan data sebelum diimpor."
             ),
         )
@@ -668,22 +805,45 @@ class ImportExcelDialog(QDialog):
         )
 
     def _execute_import(self) -> None:
-        if self._selected_file is None:
+        if self._selected_file is None or self._parsed_payload is None:
             return
         on_dup = str(self.dup_combo.currentData())
-        try:
-            summary = excel_import_service.import_products_from_file(
-                self._selected_file,
-                user_id=int(self.current_user["id"]),
-                on_duplicate=on_dup,
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "Import Gagal", str(exc))
-            return
+        payload = self._parsed_payload
+        source_name = self._selected_file.name
+        user_id = int(self.current_user["id"])
 
+        self._stop_running_worker()
+        self._set_busy(
+            True,
+            f"Menyimpan {len(self._parsed_rows):,} barang ke database, mohon tunggu...",
+        )
+        worker = _ImportWorkerThread(
+            lambda report, cancel_chk: excel_import_service.import_parsed_rows(
+                parsed=payload,
+                user_id=user_id,
+                on_duplicate=on_dup,
+                source_name=source_name,
+                progress_callback=report,
+                cancel_check=cancel_chk,
+            ),
+            parent=self,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.succeeded.connect(self._on_import_succeeded)
+        worker.failed.connect(self._on_import_failed)
+        worker.cancelled.connect(self._on_worker_cancelled)
+        self._worker = worker
+        worker.start()
+
+    def _on_import_succeeded(self, summary_obj: object) -> None:
+        self._worker = None
+        self.cancel_btn.setEnabled(True)
+        self._set_busy(False)
+        summary = summary_obj if isinstance(summary_obj, dict) else {}
         self.import_summary = summary
+
         err_preview = ""
-        if summary["errors"]:
+        if summary.get("errors"):
             err_lines = [
                 f"- Baris {e['row']}: {e['message']}" for e in summary["errors"][:5]
             ]
@@ -693,19 +853,26 @@ class ImportExcelDialog(QDialog):
             self,
             "Import Selesai",
             (
-                f"Total baris diproses: {summary['total_rows']}\n"
-                f"Produk baru ditambahkan: {summary['inserted']}\n"
-                f"Produk lama diperbarui: {summary['updated']}\n"
-                f"Duplikat dilewati: {summary['skipped']}\n"
-                f"Baris gagal: {len(summary['errors'])}"
+                f"Total baris diproses: {summary.get('total_rows', 0):,}\n"
+                f"Produk baru ditambahkan: {summary.get('inserted', 0):,}\n"
+                f"Produk lama diperbarui: {summary.get('updated', 0):,}\n"
+                f"Duplikat dilewati: {summary.get('skipped', 0):,}\n"
+                f"Baris gagal: {len(summary.get('errors', [])):,}"
                 f"{err_preview}"
             ),
         )
         self.accept()
 
+    def _on_import_failed(self, error_msg: str) -> None:
+        self._worker = None
+        self.cancel_btn.setEnabled(True)
+        self._set_busy(False)
+        self.status_label.setText(f"Import gagal: {error_msg}")
+        QMessageBox.critical(self, "Import Gagal", error_msg)
+
 
 class ProductsView(QWidget):
-    """Halaman Master Produk: pencarian, filter kategori, indikator stok, & CRUD + tiers."""
+    """Halaman Master Produk dengan paginasi SQL, debounce pencarian, & anti-lag untuk puluhan ribu barang."""
 
     products_changed = Signal()
 
@@ -726,6 +893,16 @@ class ProductsView(QWidget):
         self.current_user = current_user
         self.is_admin = current_user.get("role") == "admin"
         self._products_by_row: list[dict] = []
+        self._current_page: int = 1
+        self._total_pages: int = 1
+        self._total_count: int = 0
+        self._page_size: int = 100
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self._on_filter_changed)
+
         self._build_ui()
         self.refresh_data()
 
@@ -788,17 +965,18 @@ class ProductsView(QWidget):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Cari nama produk atau scan barcode...")
-        self.search_input.textChanged.connect(self._load_table)
+        self.search_input.textChanged.connect(self._schedule_search)
+        self.search_input.returnPressed.connect(self._on_filter_changed)
 
         self.category_filter = QComboBox()
         self.category_filter.setMinimumWidth(180)
-        self.category_filter.currentIndexChanged.connect(self._load_table)
+        self.category_filter.currentIndexChanged.connect(self._on_filter_changed)
 
         self.low_stock_only_cb = QCheckBox("Hanya Stok Menipis")
-        self.low_stock_only_cb.toggled.connect(self._load_table)
+        self.low_stock_only_cb.toggled.connect(self._on_filter_changed)
 
         self.show_inactive_cb = QCheckBox("Tampilkan Nonaktif")
-        self.show_inactive_cb.toggled.connect(self._load_table)
+        self.show_inactive_cb.toggled.connect(self._on_filter_changed)
         self.show_inactive_cb.setVisible(self.is_admin)
 
         filter_row.addWidget(self.search_input, 2)
@@ -808,7 +986,7 @@ class ProductsView(QWidget):
         filter_row.addWidget(self.show_inactive_cb)
         layout.addLayout(filter_row)
 
-        # === Tabel Produk ===
+        # === Tabel Produk (Kolom Interactive agar render instan walau 50.000+ barang) ===
         self.table = QTableWidget(0, 11)
         self.table.setHorizontalHeaderLabels(
             [
@@ -830,27 +1008,28 @@ class ProductsView(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(32)
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setSectionResizeMode(
             self.COL_NAMA, QHeaderView.ResizeMode.Stretch
         )
-        self.table.horizontalHeader().setSectionResizeMode(
-            self.COL_GROSIR, QHeaderView.ResizeMode.Stretch
-        )
-        for col in (
-            self.COL_BARCODE,
-            self.COL_KATEGORI,
-            self.COL_SATUAN,
-            self.COL_CURAH,
-            self.COL_HPP,
-            self.COL_HARGA_JUAL,
-            self.COL_STOK,
-            self.COL_STOK_MIN,
-            self.COL_STATUS,
-        ):
+        col_widths = {
+            self.COL_BARCODE: 120,
+            self.COL_KATEGORI: 120,
+            self.COL_SATUAN: 62,
+            self.COL_CURAH: 66,
+            self.COL_HPP: 98,
+            self.COL_HARGA_JUAL: 102,
+            self.COL_GROSIR: 145,
+            self.COL_STOK: 70,
+            self.COL_STOK_MIN: 58,
+            self.COL_STATUS: 78,
+        }
+        for col, width in col_widths.items():
             self.table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.table.setColumnWidth(col, width)
 
         if not self.is_admin:
             self.table.setColumnHidden(self.COL_HPP, True)
@@ -859,13 +1038,60 @@ class ProductsView(QWidget):
 
         layout.addWidget(self.table, 1)
 
-        # === Ringkasan Bawah ===
+        # === Bar Ringkasan & Paginasi Bawah ===
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+
         self.summary_label = QLabel("")
         self.summary_label.setObjectName("MutedLabel")
-        layout.addWidget(self.summary_label)
+        bottom_row.addWidget(self.summary_label, 1)
+
+        bottom_row.addWidget(QLabel("Per halaman:"))
+        self.page_size_combo = QComboBox()
+        for sz in (50, 100, 250, 500):
+            self.page_size_combo.addItem(str(sz), sz)
+        self.page_size_combo.setCurrentIndex(1)  # Default 100 baris/halaman
+        self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
+        bottom_row.addWidget(self.page_size_combo)
+
+        self.prev_page_btn = QPushButton("« Sebelumnya")
+        self.prev_page_btn.clicked.connect(self._go_prev_page)
+        self.page_info_label = QLabel("Halaman 1 / 1")
+        self.page_info_label.setStyleSheet("font-weight: 700; padding: 0 6px;")
+        self.next_page_btn = QPushButton("Berikutnya »")
+        self.next_page_btn.clicked.connect(self._go_next_page)
+
+        bottom_row.addWidget(self.prev_page_btn)
+        bottom_row.addWidget(self.page_info_label)
+        bottom_row.addWidget(self.next_page_btn)
+        layout.addLayout(bottom_row)
+
+    def _schedule_search(self) -> None:
+        self._search_timer.start()
+
+    def _on_filter_changed(self) -> None:
+        self._search_timer.stop()
+        self._current_page = 1
+        self._load_table()
+
+    def _on_page_size_changed(self) -> None:
+        data = self.page_size_combo.currentData()
+        self._page_size = int(data) if data is not None else 100
+        self._current_page = 1
+        self._load_table()
+
+    def _go_prev_page(self) -> None:
+        if self._current_page > 1:
+            self._current_page -= 1
+            self._load_table()
+
+    def _go_next_page(self) -> None:
+        if self._current_page < self._total_pages:
+            self._current_page += 1
+            self._load_table()
 
     def refresh_data(self) -> None:
-        """Memuat ulang daftar kategori, alert stok menipis, dan tabel produk."""
+        """Memuat ulang daftar kategori, alert stok menipis, dan halaman produk aktif."""
         selected_cat = self.category_filter.currentData()
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
@@ -882,25 +1108,26 @@ class ProductsView(QWidget):
         self._load_table()
 
     def _refresh_low_stock_banner(self) -> None:
-        low_products = product_repo.get_low_stock_products()
-        if not low_products:
+        info = product_repo.get_low_stock_summary(sample_limit=4)
+        low_count = int(info["low_count"])
+        if low_count == 0:
             self.low_stock_banner.setVisible(False)
             return
 
-        out_count = sum(1 for p in low_products if float(p["stok"]) <= 0)
-        sample_names = ", ".join(p["nama"] for p in low_products[:4])
-        extra = f", +{len(low_products) - 4} lainnya" if len(low_products) > 4 else ""
+        out_count = int(info["out_count"])
+        sample_names = ", ".join(info["sample_names"])
+        extra = f", +{low_count - len(info['sample_names']):,} lainnya" if low_count > len(info["sample_names"]) else ""
 
         if out_count > 0:
             self.low_stock_banner.setObjectName("CriticalStockBanner")
             msg = (
-                f"PERHATIAN STOK: {len(low_products)} produk stok menipis "
-                f"({out_count} habis): {sample_names}{extra}."
+                f"PERHATIAN STOK: {low_count:,} produk stok menipis "
+                f"({out_count:,} habis): {sample_names}{extra}."
             )
         else:
             self.low_stock_banner.setObjectName("LowStockBanner")
             msg = (
-                f"Peringatan Stok Menipis ({len(low_products)} produk): "
+                f"Peringatan Stok Menipis ({low_count:,} produk): "
                 f"{sample_names}{extra}."
             )
 
@@ -909,8 +1136,8 @@ class ProductsView(QWidget):
         self.low_stock_banner.style().polish(self.low_stock_banner)
         self.low_stock_banner.setVisible(True)
 
-    def _format_tiers_summary(self, product_id: int, is_curah: int) -> str:
-        tiers = product_repo.get_product_tiers(product_id)
+    @staticmethod
+    def _format_tiers_from_list(tiers: list[dict], is_curah: int) -> str:
         if not tiers:
             return "-"
         return " | ".join(
@@ -919,107 +1146,116 @@ class ProductsView(QWidget):
         )
 
     def _load_table(self) -> None:
-        keyword = self.search_input.text().strip().lower()
+        keyword = self.search_input.text().strip()
         selected_cat = self.category_filter.currentData()
         active_only = not (self.is_admin and self.show_inactive_cb.isChecked())
         low_only = self.low_stock_only_cb.isChecked()
 
-        products = product_repo.list_products(
+        page_data = product_repo.query_products_page(
+            keyword=keyword,
             category_id=selected_cat,
             active_only=active_only,
+            low_stock_only=low_only,
+            page=self._current_page,
+            page_size=self._page_size,
+            include_tiers=True,
         )
 
-        filtered: list[dict] = []
-        for prod in products:
-            if keyword:
-                nama_match = keyword in (prod.get("nama") or "").lower()
-                barcode_match = keyword in (prod.get("barcode") or "").lower()
-                if not (nama_match or barcode_match):
-                    continue
-            if low_only and float(prod["stok"]) > float(prod["stok_minimum"]):
-                continue
-            filtered.append(prod)
-
-        self._products_by_row = filtered
-        self.table.setRowCount(len(filtered))
+        items: list[dict] = page_data["items"]
+        self._current_page = int(page_data["page"])
+        self._total_pages = int(page_data["total_pages"])
+        self._total_count = int(page_data["total_count"])
+        self._products_by_row = items
 
         bold_font = QFont()
         bold_font.setBold(True)
+        bg_inactive, fg_inactive = QColor(COLOR_INACTIVE_BG), QColor(COLOR_INACTIVE_FG)
+        bg_out, fg_out = QColor(COLOR_STOCK_OUT_BG), QColor(COLOR_STOCK_OUT_FG)
+        bg_low, fg_low = QColor(COLOR_STOCK_LOW_BG), QColor(COLOR_STOCK_LOW_FG)
 
-        for row_idx, prod in enumerate(filtered):
-            is_curah = int(prod["is_curah"])
-            is_active = int(prod["is_active"]) == 1
-            stok = float(prod["stok"])
-            stok_min = float(prod["stok_minimum"])
-            tiers_text = self._format_tiers_summary(int(prod["id"]), is_curah)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(items))
+            for row_idx, prod in enumerate(items):
+                is_curah = int(prod["is_curah"])
+                is_active = int(prod["is_active"]) == 1
+                stok = float(prod["stok"])
+                stok_min = float(prod["stok_minimum"])
+                tiers_text = self._format_tiers_from_list(prod.get("tiers") or [], is_curah)
 
-            if not is_active:
-                status_text = "Nonaktif"
-            elif stok <= 0:
-                status_text = "HABIS"
-            elif stok <= stok_min:
-                status_text = "MENIPIS"
-            else:
-                status_text = "Aman"
+                if not is_active:
+                    status_text = "Nonaktif"
+                elif stok <= 0:
+                    status_text = "HABIS"
+                elif stok <= stok_min:
+                    status_text = "MENIPIS"
+                else:
+                    status_text = "Aman"
 
-            values = [
-                prod.get("barcode") or "-",
-                prod["nama"],
-                prod.get("nama_kategori") or "-",
-                prod["satuan"],
-                "Curah" if is_curah else "Satuan",
-                format_rupiah(prod["harga_beli"]),
-                format_rupiah(prod["harga_jual"]),
-                tiers_text,
-                format_qty(stok, is_curah),
-                format_qty(stok_min, is_curah),
-                status_text,
-            ]
+                values = (
+                    prod.get("barcode") or "-",
+                    prod["nama"],
+                    prod.get("nama_kategori") or "-",
+                    prod["satuan"],
+                    "Curah" if is_curah else "Satuan",
+                    format_rupiah(prod["harga_beli"]),
+                    format_rupiah(prod["harga_jual"]),
+                    tiers_text,
+                    format_qty(stok, is_curah),
+                    format_qty(stok_min, is_curah),
+                    status_text,
+                )
 
-            row_bg: Optional[QColor] = None
-            row_fg: Optional[QColor] = None
-            if not is_active:
-                row_bg = QColor(COLOR_INACTIVE_BG)
-                row_fg = QColor(COLOR_INACTIVE_FG)
-            elif stok <= 0:
-                row_bg = QColor(COLOR_STOCK_OUT_BG)
-                row_fg = QColor(COLOR_STOCK_OUT_FG)
-            elif stok <= stok_min:
-                row_bg = QColor(COLOR_STOCK_LOW_BG)
-                row_fg = QColor(COLOR_STOCK_LOW_FG)
+                row_bg: Optional[QColor] = None
+                row_fg: Optional[QColor] = None
+                if not is_active:
+                    row_bg, row_fg = bg_inactive, fg_inactive
+                elif stok <= 0:
+                    row_bg, row_fg = bg_out, fg_out
+                elif stok <= stok_min:
+                    row_bg, row_fg = bg_low, fg_low
 
-            for col_idx, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if col_idx in (
-                    self.COL_HPP,
-                    self.COL_HARGA_JUAL,
-                    self.COL_STOK,
-                    self.COL_STOK_MIN,
-                ):
-                    item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                elif col_idx in (self.COL_SATUAN, self.COL_CURAH, self.COL_STATUS):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx in (
+                        self.COL_HPP,
+                        self.COL_HARGA_JUAL,
+                        self.COL_STOK,
+                        self.COL_STOK_MIN,
+                    ):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    elif col_idx in (self.COL_SATUAN, self.COL_CURAH, self.COL_STATUS):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-                if col_idx in (self.COL_STOK, self.COL_STATUS) and stok <= stok_min and is_active:
-                    item.setFont(bold_font)
+                    if col_idx in (self.COL_STOK, self.COL_STATUS) and stok <= stok_min and is_active:
+                        item.setFont(bold_font)
 
-                if row_bg is not None:
-                    item.setBackground(row_bg)
-                if row_fg is not None:
-                    item.setForeground(row_fg)
+                    if row_bg is not None:
+                        item.setBackground(row_bg)
+                    if row_fg is not None:
+                        item.setForeground(row_fg)
 
-                self.table.setItem(row_idx, col_idx, item)
-            self.table.setRowHeight(row_idx, 34)
+                    self.table.setItem(row_idx, col_idx, item)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
-        if filtered:
-            self.summary_label.setText(f"Menampilkan {len(filtered)} produk.")
+        self.page_info_label.setText(f"Halaman {self._current_page:,} / {self._total_pages:,}")
+        self.prev_page_btn.setEnabled(self._current_page > 1)
+        self.next_page_btn.setEnabled(self._current_page < self._total_pages)
+
+        if self._total_count > 0:
+            start_no = (self._current_page - 1) * self._page_size + 1
+            end_no = start_no + len(items) - 1
+            self.summary_label.setText(
+                f"Menampilkan {start_no:,}–{end_no:,} dari {self._total_count:,} produk."
+            )
         elif keyword or selected_cat is not None or low_only:
             self.summary_label.setText("Tidak ada produk yang cocok dengan filter pencarian.")
         else:
             self.summary_label.setText(
-                "Belum ada produk. Klik '+ Tambah Produk' atau 'Import Excel / CSV' untuk mulai mengisi barang."
+                "Belum ada produk. Klik '+ Tambah Produk' atau 'Import Excel / CSV / PDF' untuk mulai mengisi barang."
             )
 
     def _get_selected_product(self) -> Optional[dict]:
@@ -1105,5 +1341,7 @@ class ProductsView(QWidget):
             return
         dialog = ImportExcelDialog(current_user=self.current_user, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._current_page = 1
             self.refresh_data()
             self.products_changed.emit()
+

@@ -8,13 +8,20 @@ alias nama kolom otomatis.
 from contextlib import closing
 import csv
 from datetime import datetime
+import gc
 from pathlib import Path
 import re
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 from src import database
 
 DbPath = Optional[Union[str, Path]]
+ProgressCallback = Callable[[int, int, str], None]
+CancelCheck = Callable[[], bool]
+
+
+class ImportCancelledError(Exception):
+    """Dilempar bila pengguna membatalkan proses pembacaan atau import file besar."""
 
 # Alias nama kolom fleksibel (semua dinormalisasi ke lowercase tanpa simbol berlebih)
 _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
@@ -288,8 +295,51 @@ def _find_header_row(raw_rows: list[list[Any]], scan_limit: int = 25) -> Optiona
     return None
 
 
-def _extract_pdf_rows(file_path: Path) -> list[list[Any]]:
-    """Mengekstrak tabel barang dari file PDF (mendukung tabel bergaris & tanpa garis)."""
+def _extract_page_by_strategy(page: Any, strategy: str) -> list[list[str]]:
+    """Mengekstrak baris dari 1 halaman PDF menggunakan strategi tunggal yang sudah terpilih."""
+    rows: list[list[str]] = []
+    if strategy == "bordered":
+        for table in page.extract_tables() or []:
+            for row in table:
+                if not row:
+                    continue
+                cleaned = [_clean_pdf_cell(c) for c in row]
+                if any(cleaned):
+                    rows.append(cleaned)
+    elif strategy == "text_table":
+        for table in (
+            page.extract_tables(
+                table_settings={
+                    "vertical_strategy": "text",
+                    "horizontal_strategy": "text",
+                }
+            )
+            or []
+        ):
+            for row in table:
+                if not row:
+                    continue
+                cleaned = [_clean_pdf_cell(c) for c in row]
+                if any(cleaned):
+                    rows.append(cleaned)
+    else:  # spaced_text
+        layout_text = page.extract_text(layout=True) or ""
+        for line in layout_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            cols = [c.strip() for c in re.split(r"\s{2,}", stripped) if c.strip()]
+            if len(cols) >= 2:
+                rows.append(cols)
+    return rows
+
+
+def _extract_pdf_rows(
+    file_path: Path,
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> list[list[Any]]:
+    """Mengekstrak tabel barang dari file PDF secara hemat RAM (probe 3 halaman -> stream 1 strategi)."""
     try:
         import pdfplumber  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -297,82 +347,106 @@ def _extract_pdf_rows(file_path: Path) -> list[list[Any]]:
             "Library 'pdfplumber' belum terpasang. Jalankan 'pip install pdfplumber'."
         ) from exc
 
-    bordered_rows: list[list[str]] = []
-    text_table_rows: list[list[str]] = []
-    spaced_text_rows: list[list[str]] = []
+    bordered_probe: list[list[str]] = []
+    spaced_probe: list[list[str]] = []
+    text_probe: list[list[str]] = []
     any_text_found = False
 
     with pdfplumber.open(str(file_path)) as pdf:
-        if not pdf.pages:
+        total_pages = len(pdf.pages)
+        if total_pages == 0:
             raise ValueError("File PDF tidak memiliki halaman.")
 
-        for page in pdf.pages:
-            raw_text = (page.extract_text() or "").strip()
-            if raw_text:
-                any_text_found = True
+        probe_limit = min(3, total_pages)
+        for idx in range(probe_limit):
+            if cancel_check is not None and cancel_check():
+                raise ImportCancelledError("Pembacaan file PDF dibatalkan.")
+            page = pdf.pages[idx]
+            try:
+                raw_text = (page.extract_text() or "").strip()
+                if raw_text:
+                    any_text_found = True
 
-            # Strategi 1: Tabel bergaris (standar ekspor Excel / SID Retail / iPOS)
-            for table in page.extract_tables() or []:
-                for row in table:
-                    if not row:
-                        continue
-                    cleaned = [_clean_pdf_cell(c) for c in row]
-                    if any(cleaned):
-                        bordered_rows.append(cleaned)
+                bordered_probe.extend(_extract_page_by_strategy(page, "bordered"))
+                spaced_probe.extend(_extract_page_by_strategy(page, "spaced_text"))
+                # Strategi text_table paling berat CPU; hanya jalankan saat probe jika bordered belum lengkap
+                if not bordered_probe or _find_header_row(bordered_probe, scan_limit=30) is None:
+                    text_probe.extend(_extract_page_by_strategy(page, "text_table"))
+            finally:
+                if hasattr(page, "flush_cache"):
+                    page.flush_cache()
 
-            # Strategi 2: Tabel berbasis posisi teks (untuk PDF laporan tanpa garis vertikal)
-            for table in (
-                page.extract_tables(
-                    table_settings={
-                        "vertical_strategy": "text",
-                        "horizontal_strategy": "text",
-                    }
+            if progress_callback is not None:
+                progress_callback(
+                    idx + 1,
+                    total_pages,
+                    f"Mendeteksi format tabel PDF (halaman {idx + 1}/{total_pages})...",
                 )
-                or []
-            ):
-                for row in table:
-                    if not row:
-                        continue
-                    cleaned = [_clean_pdf_cell(c) for c in row]
-                    if any(cleaned):
-                        text_table_rows.append(cleaned)
 
-            # Strategi 3: Layout teks dipisahkan 2+ spasi berturut-turut
-            layout_text = page.extract_text(layout=True) or ""
-            for line in layout_text.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                cols = [c.strip() for c in re.split(r"\s{2,}", stripped) if c.strip()]
-                if len(cols) >= 2:
-                    spaced_text_rows.append(cols)
+        if not any_text_found and not bordered_probe:
+            raise ValueError(
+                "File PDF ini tidak mengandung teks (kemungkinan berupa foto atau hasil scan kertas). "
+                "Gunakan PDF hasil ekspor langsung dari aplikasi kasir sebelumnya, atau konversi ke Excel (.xlsx) terlebih dahulu."
+            )
 
-    if not any_text_found and not bordered_rows:
-        raise ValueError(
-            "File PDF ini tidak mengandung teks (kemungkinan berupa foto atau hasil scan kertas). "
-            "Gunakan PDF hasil ekspor langsung dari aplikasi kasir sebelumnya, atau konversi ke Excel (.xlsx) terlebih dahulu."
-        )
+        # Pilih 1 strategi pemenang dari hasil probe agar halaman berikutnya 3-4x lebih cepat & hemat RAM
+        candidates: list[tuple[str, list[list[str]]]] = [
+            ("bordered", bordered_probe),
+            ("spaced_text", spaced_probe),
+            ("text_table", text_probe),
+        ]
+        chosen_strategy = "bordered"
+        chosen_rows: list[list[str]] = []
+        best_score = (-1, -1)
 
-    # Pilih strategi terbaik yang berhasil menemukan header 'nama' + kolom terbanyak
-    best_rows: Optional[list[list[str]]] = None
-    best_score = (-1, -1)
-    for candidate_rows in (bordered_rows, spaced_text_rows, text_table_rows):
-        if not candidate_rows:
-            continue
-        found = _find_header_row(candidate_rows, scan_limit=30)
-        if found is None:
-            continue
-        hdr_idx, c_map, _ = found
-        data_count = max(0, len(candidate_rows) - hdr_idx - 1)
-        score = (len(c_map), data_count)
-        if score > best_score:
-            best_score = score
-            best_rows = candidate_rows
+        for strat_name, cand_rows in candidates:
+            if not cand_rows:
+                continue
+            found = _find_header_row(cand_rows, scan_limit=30)
+            if found is None:
+                continue
+            hdr_idx, c_map, _ = found
+            data_count = max(0, len(cand_rows) - hdr_idx - 1)
+            score = (len(c_map), data_count)
+            if score > best_score:
+                best_score = score
+                chosen_strategy = strat_name
+                chosen_rows = cand_rows
 
-    if best_rows is not None:
-        return best_rows
+        if not chosen_rows:
+            for strat_name, cand_rows in candidates:
+                if cand_rows:
+                    chosen_strategy = strat_name
+                    chosen_rows = cand_rows
+                    break
 
-    return bordered_rows or spaced_text_rows or text_table_rows
+        # Bebaskan memori kandidat probe yang tidak terpilih
+        bordered_probe = []
+        spaced_probe = []
+        text_probe = []
+
+        # Stream sisa halaman menggunakan strategi pemenang + flush_cache setiap halaman
+        for idx in range(probe_limit, total_pages):
+            if cancel_check is not None and cancel_check():
+                raise ImportCancelledError("Pembacaan file PDF dibatalkan.")
+            page = pdf.pages[idx]
+            try:
+                chosen_rows.extend(_extract_page_by_strategy(page, chosen_strategy))
+            finally:
+                if hasattr(page, "flush_cache"):
+                    page.flush_cache()
+
+            if (idx + 1) % 25 == 0:
+                gc.collect()
+
+            if progress_callback is not None:
+                progress_callback(
+                    idx + 1,
+                    total_pages,
+                    f"Membaca PDF halaman {idx + 1}/{total_pages} ({len(chosen_rows)} baris)...",
+                )
+
+    return chosen_rows
 
 
 def _read_text_with_fallback(file_path: Path) -> str:
@@ -386,7 +460,11 @@ def _read_text_with_fallback(file_path: Path) -> str:
     return raw_bytes.decode("latin-1", errors="replace")
 
 
-def _read_raw_rows(file_path: Path) -> list[list[Any]]:
+def _read_raw_rows(
+    file_path: Path,
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> list[list[Any]]:
     suffix = file_path.suffix.lower()
     if suffix == ".xlsx":
         try:
@@ -399,11 +477,25 @@ def _read_raw_rows(file_path: Path) -> list[list[Any]]:
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         try:
             sheet = wb.active
-            return [list(row) for row in sheet.iter_rows(values_only=True)]
+            total_est = int(getattr(sheet, "max_row", 0) or 0)
+            raw_rows: list[list[Any]] = []
+            for idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+                if cancel_check is not None and idx % 500 == 0 and cancel_check():
+                    raise ImportCancelledError("Pembacaan file Excel dibatalkan.")
+                raw_rows.append(list(row))
+                if progress_callback is not None and idx % 500 == 0:
+                    progress_callback(
+                        idx,
+                        max(total_est, idx),
+                        f"Membaca Excel baris ke-{idx:,}...",
+                    )
+            return raw_rows
         finally:
             wb.close()
 
     if suffix in (".csv", ".txt"):
+        if progress_callback is not None:
+            progress_callback(0, 0, "Membaca file CSV...")
         content = _read_text_with_fallback(file_path)
         lines = content.splitlines()
         sample_lines = [ln for ln in lines[:20] if ln.strip()]
@@ -422,14 +514,22 @@ def _read_raw_rows(file_path: Path) -> list[list[Any]]:
         return [list(row) for row in reader]
 
     if suffix == ".pdf":
-        return _extract_pdf_rows(file_path)
+        return _extract_pdf_rows(
+            file_path,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
 
     raise ValueError(
         f"Format file '{suffix}' belum didukung. Gunakan file Excel (.xlsx), CSV (.csv), atau PDF (.pdf)."
     )
 
 
-def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
+def parse_excel_or_csv(
+    file_path: Union[str, Path],
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> dict:
     """Membaca & memvalidasi baris produk dari file ``.xlsx``, ``.csv``, atau ``.pdf``.
 
     Returns:
@@ -440,7 +540,11 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"File import tidak ditemukan: {path}")
 
-    raw_rows = _read_raw_rows(path)
+    raw_rows = _read_raw_rows(
+        path,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
     if not raw_rows:
         raise ValueError("File kosong atau tidak berisi data tabel.")
 
@@ -465,8 +569,20 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
         return row[idx]
 
     nama_header_aliases = set(_COLUMN_ALIASES["nama"])
+    data_slice = raw_rows[header_row_idx + 1 :]
+    total_data = len(data_slice)
 
-    for offset, row in enumerate(raw_rows[header_row_idx + 1 :], start=header_row_idx + 2):
+    for rel_idx, row in enumerate(data_slice):
+        offset = header_row_idx + 2 + rel_idx
+        if cancel_check is not None and rel_idx % 500 == 0 and cancel_check():
+            raise ImportCancelledError("Validasi data dibatalkan.")
+        if progress_callback is not None and rel_idx % 500 == 0 and total_data > 0:
+            progress_callback(
+                rel_idx + 1,
+                total_data,
+                f"Memvalidasi baris {rel_idx + 1:,}/{total_data:,}...",
+            )
+
         if not any(str(c or "").strip() for c in row):
             continue
 
@@ -555,32 +671,31 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
     }
 
 
-def import_products_from_file(
-    file_path: Union[str, Path],
+def import_parsed_rows(
+    parsed: dict,
     user_id: int,
     on_duplicate: str = "update",
+    source_name: str = "import",
     db_path: DbPath = None,
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> dict:
-    """Mengimpor data produk dari Excel/CSV ke database SQLite secara atomik.
+    """Menyimpan hasil ``parse_excel_or_csv()`` ke SQLite secara atomik & cepat O(N).
 
-    Args:
-        file_path: Path file ``.xlsx`` atau ``.csv``.
-        user_id: ID operator yang melakukan import (untuk log ``stock_movements``).
-        on_duplicate: ``'update'`` (perbarui barang yang sudah ada) atau ``'skip'`` (lewati).
-        db_path: Opsional path database target.
+    Menggunakan peta cache in-memory untuk kategori, barcode, dan nama produk sehingga
+    import 10.000+ barang selesai dalam hitungan detik tanpa query scan berulang.
     """
     if on_duplicate not in ("update", "skip"):
         raise ValueError("on_duplicate harus 'update' atau 'skip'.")
 
-    parsed = parse_excel_or_csv(file_path)
     rows = parsed["rows"]
     errors = list(parsed["errors"])
+    total_to_write = len(rows)
 
     inserted = 0
     updated = 0
     skipped = 0
     now_str = _now_str()
-    source_name = Path(file_path).name
 
     with closing(database.get_connection(db_path)) as conn:
         with conn:
@@ -589,7 +704,32 @@ def import_products_from_file(
                 str(r["nama_kategori"]).strip().lower(): int(r["id"]) for r in category_rows
             }
 
-            for item in rows:
+            # Muat indeks produk eksisting sekali saja (hilangkan N+1 & full table scan LOWER(nama))
+            existing_rows = conn.execute(
+                "SELECT id, barcode, nama, stok FROM products;"
+            ).fetchall()
+            barcode_map: dict[str, tuple[int, float]] = {}
+            name_map: dict[str, tuple[int, float]] = {}
+            for er in existing_rows:
+                pid_val = int(er["id"])
+                stok_val = float(er["stok"])
+                bc = er["barcode"]
+                if bc is not None and str(bc).strip():
+                    barcode_map[str(bc).strip()] = (pid_val, stok_val)
+                nm = str(er["nama"] or "").strip().lower()
+                if nm and nm not in name_map:
+                    name_map[nm] = (pid_val, stok_val)
+
+            for idx, item in enumerate(rows, start=1):
+                if cancel_check is not None and idx % 200 == 0 and cancel_check():
+                    raise ImportCancelledError("Proses simpan ke database dibatalkan.")
+                if progress_callback is not None and (idx == 1 or idx % 200 == 0 or idx == total_to_write):
+                    progress_callback(
+                        idx,
+                        total_to_write,
+                        f"Menyimpan barang ke database ({idx:,}/{total_to_write:,})...",
+                    )
+
                 category_id: Optional[int] = None
                 if item["kategori"]:
                     cat_key = item["kategori"].strip().lower()
@@ -609,26 +749,21 @@ def import_products_from_file(
                                 category_map[cat_key] = int(cat_row["id"])
                     category_id = category_map.get(cat_key)
 
-                # Cari produk eksisting berdasarkan barcode (prioritas) atau nama jika barcode kosong
-                existing = None
-                if item["barcode"] is not None:
-                    existing = conn.execute(
-                        "SELECT id, stok FROM products WHERE barcode = ?;",
-                        (item["barcode"],),
-                    ).fetchone()
+                # Cari produk eksisting dari cache O(1) (barcode prioritas, lalu nama)
+                bc_key = item["barcode"]
+                nm_key = item["nama"].strip().lower()
+                existing_info: Optional[tuple[int, float]] = None
+                if bc_key is not None:
+                    existing_info = barcode_map.get(bc_key)
                 else:
-                    existing = conn.execute(
-                        "SELECT id, stok FROM products WHERE LOWER(nama) = LOWER(?);",
-                        (item["nama"],),
-                    ).fetchone()
+                    existing_info = name_map.get(nm_key)
 
-                if existing is not None:
+                if existing_info is not None:
                     if on_duplicate == "skip":
                         skipped += 1
                         continue
 
-                    pid = int(existing["id"])
-                    old_stok = float(existing["stok"])
+                    pid, old_stok = existing_info
                     new_stok = float(item["stok"])
 
                     conn.execute(
@@ -654,14 +789,13 @@ def import_products_from_file(
                     )
                     if item["tiers"]:
                         conn.execute("DELETE FROM product_tiers WHERE product_id = ?;", (pid,))
-                        for min_qty, harga_satuan in item["tiers"]:
-                            conn.execute(
-                                """
-                                INSERT INTO product_tiers (product_id, min_qty, harga_satuan)
-                                VALUES (?, ?, ?);
-                                """,
-                                (pid, min_qty, harga_satuan),
-                            )
+                        conn.executemany(
+                            """
+                            INSERT INTO product_tiers (product_id, min_qty, harga_satuan)
+                            VALUES (?, ?, ?);
+                            """,
+                            [(pid, mq, hp) for mq, hp in item["tiers"]],
+                        )
 
                     diff_stok = round(new_stok - old_stok, 4)
                     if diff_stok != 0:
@@ -672,6 +806,10 @@ def import_products_from_file(
                             """,
                             (pid, diff_stok, f"Import update ({source_name})", user_id, now_str),
                         )
+
+                    if bc_key is not None:
+                        barcode_map[bc_key] = (pid, new_stok)
+                    name_map[nm_key] = (pid, new_stok)
                     updated += 1
                 else:
                     cursor = conn.execute(
@@ -683,7 +821,7 @@ def import_products_from_file(
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);
                         """,
                         (
-                            item["barcode"],
+                            bc_key,
                             item["nama"],
                             category_id,
                             item["satuan"],
@@ -696,13 +834,13 @@ def import_products_from_file(
                         ),
                     )
                     pid = int(cursor.lastrowid)
-                    for min_qty, harga_satuan in item["tiers"]:
-                        conn.execute(
+                    if item["tiers"]:
+                        conn.executemany(
                             """
                             INSERT OR IGNORE INTO product_tiers (product_id, min_qty, harga_satuan)
                             VALUES (?, ?, ?);
                             """,
-                            (pid, min_qty, harga_satuan),
+                            [(pid, mq, hp) for mq, hp in item["tiers"]],
                         )
                     if item["stok"] > 0:
                         conn.execute(
@@ -712,6 +850,11 @@ def import_products_from_file(
                             """,
                             (pid, item["stok"], f"Import baru ({source_name})", user_id, now_str),
                         )
+
+                    if bc_key is not None:
+                        barcode_map[bc_key] = (pid, float(item["stok"]))
+                    if nm_key:
+                        name_map[nm_key] = (pid, float(item["stok"]))
                     inserted += 1
 
     return {
@@ -722,6 +865,42 @@ def import_products_from_file(
         "errors": errors,
         "detected_columns": parsed["detected_columns"],
     }
+
+
+def import_products_from_file(
+    file_path: Union[str, Path],
+    user_id: int,
+    on_duplicate: str = "update",
+    db_path: DbPath = None,
+    progress_callback: Optional[ProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> dict:
+    """Mengimpor data produk dari Excel/CSV/PDF ke database SQLite secara atomik.
+
+    Args:
+        file_path: Path file ``.xlsx``, ``.csv``, atau ``.pdf``.
+        user_id: ID operator yang melakukan import (untuk log ``stock_movements``).
+        on_duplicate: ``'update'`` (perbarui barang yang sudah ada) atau ``'skip'`` (lewati).
+        db_path: Opsional path database target.
+    """
+    if on_duplicate not in ("update", "skip"):
+        raise ValueError("on_duplicate harus 'update' atau 'skip'.")
+
+    parsed = parse_excel_or_csv(
+        file_path,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+    return import_parsed_rows(
+        parsed=parsed,
+        user_id=user_id,
+        on_duplicate=on_duplicate,
+        source_name=Path(file_path).name,
+        db_path=db_path,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+
 
 
 def create_import_template(output_path: Union[str, Path]) -> Path:

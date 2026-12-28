@@ -146,18 +146,21 @@ class HomeView(QWidget):
         return val_lbl, sub_lbl
 
     def refresh_data(self) -> None:
-        """Memperbarui angka ringkasan hari ini di halaman Beranda."""
+        """Memperbarui angka ringkasan hari ini di halaman Beranda (100% SQL agregat cepat)."""
         today_str = date.today().isoformat()
         summary = report_repo.get_sales_summary(today_str, today_str)
-        all_products = product_repo.list_products(active_only=True)
-        low_products = product_repo.get_low_stock_products()
-        customers = customer_repo.list_customers()
-        total_piutang = round(sum(float(c["total_utang"]) for c in customers), 2)
+        prod_counts = product_repo.get_product_counts()
+        cust_summary = customer_repo.get_customer_summary()
 
-        self.onboarding_banner.setVisible(len(all_products) == 0)
+        total_active = int(prod_counts["total_active"])
+        low_stock = int(prod_counts["low_stock"])
+        total_customers = int(cust_summary["total_customers"])
+        total_piutang = float(cust_summary["total_piutang"])
+
+        self.onboarding_banner.setVisible(total_active == 0)
 
         self.lbl_omzet[0].setText(format_rupiah(summary["total_omzet"]))
-        self.lbl_omzet[1].setText(f"{summary['total_transaksi']} nota hari ini")
+        self.lbl_omzet[1].setText(f"{summary['total_transaksi']:,} nota hari ini")
 
         if self.is_admin:
             self.lbl_laba_kas[0].setText(format_rupiah(summary["estimasi_laba_kotor"]))
@@ -167,10 +170,10 @@ class HomeView(QWidget):
             self.lbl_laba_kas[1].setText("Penjualan + bayar bon")
 
         self.lbl_piutang[0].setText(format_rupiah(total_piutang))
-        self.lbl_piutang[1].setText(f"{len(customers)} pelanggan terdaftar")
+        self.lbl_piutang[1].setText(f"{total_customers:,} pelanggan terdaftar")
 
-        self.lbl_low_stock[0].setText(f"{len(low_products)} barang")
-        self.lbl_low_stock[1].setText(f"Dari {len(all_products)} produk aktif")
+        self.lbl_low_stock[0].setText(f"{low_stock:,} barang")
+        self.lbl_low_stock[1].setText(f"Dari {total_active:,} produk aktif")
 
 
 class MainWindow(QMainWindow):
@@ -355,6 +358,9 @@ class MainWindow(QMainWindow):
         ribbon_layout.addWidget(btn)
 
     def _wire_cross_view_signals(self) -> None:
+        self._dirty_pages: set[str] = set()
+        self._current_page_key: Optional[str] = None
+
         self.home_view.navigate_requested.connect(self.switch_page)
         self.pos_view.navigate_requested.connect(self.switch_page)
         self.pos_view.transaction_completed.connect(self._on_transaction_completed)
@@ -362,9 +368,13 @@ class MainWindow(QMainWindow):
         self.pos_view.open_drawer_requested.connect(self._on_open_cash_drawer)
         self.debt_view.debt_changed.connect(self._on_debt_changed)
 
+        self.products_view.products_changed.connect(
+            lambda: self._mark_dirty("home", "pos", "stock")
+        )
         if self.stock_view is not None:
-            self.products_view.products_changed.connect(self.stock_view.refresh_data)
-            self.stock_view.stock_changed.connect(self.products_view.refresh_data)
+            self.stock_view.stock_changed.connect(
+                lambda: self._mark_dirty("home", "pos", "products")
+            )
 
         if self.reports_view is not None:
             self.reports_view.reprint_transaction_requested.connect(
@@ -373,6 +383,12 @@ class MainWindow(QMainWindow):
 
         if self.settings_view is not None:
             self.settings_view.config_updated.connect(self._on_config_updated)
+
+    def _mark_dirty(self, *page_keys: str) -> None:
+        """Menandai halaman lain agar di-refresh secara malas (lazy) saat dibuka nanti."""
+        for key in page_keys:
+            if key in self._pages and key != self._current_page_key:
+                self._dirty_pages.add(key)
 
     def _on_config_updated(self, new_config: dict) -> None:
         self.printer_config = dict(new_config)
@@ -408,13 +424,8 @@ class MainWindow(QMainWindow):
                 ),
             )
 
-        self.home_view.refresh_data()
-        self.products_view.refresh_data()
-        self.debt_view.refresh_data()
-        if self.stock_view is not None:
-            self.stock_view.refresh_data()
-        if self.reports_view is not None:
-            self.reports_view.refresh_data()
+        # Tandai halaman non-aktif agar tidak me-reload 5 tabel sekaligus saat kasir sedang melayani
+        self._mark_dirty("home", "products", "debt", "stock", "reports")
 
     def _on_open_cash_drawer(self) -> None:
         result = printer_service.open_cash_drawer(
@@ -462,26 +473,27 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Gagal Cetak Ulang", result["message"])
 
     def _on_debt_changed(self) -> None:
-        self.home_view.refresh_data()
-        if self.reports_view is not None:
-            self.reports_view.refresh_data()
+        self._mark_dirty("home", "pos", "reports")
 
     def _select_default_page(self) -> None:
         # Jika database masih kosong (install baru), tampilkan Beranda agar alur kerja awal jelas
-        if self.is_admin and not product_repo.list_products(active_only=True):
+        total_active = product_repo.get_product_counts()["total_active"]
+        if self.is_admin and total_active == 0:
             self.switch_page("home")
         else:
             self.switch_page("pos")
 
     def switch_page(self, key: str) -> None:
-        """Berpindah ke halaman target, menyegarkan data, dan auto-focus barcode di POS."""
+        """Berpindah ke halaman target, menyegarkan halaman aktif, dan auto-focus barcode di POS."""
         if key not in self._page_indices:
             return
+        self._current_page_key = key
         self.stack.setCurrentIndex(self._page_indices[key])
         btn = self._nav_buttons.get(key)
         if btn is not None:
             btn.setChecked(True)
 
+        self._dirty_pages.discard(key)
         page = self._pages[key]
         refresh = getattr(page, "refresh_data", None)
         if callable(refresh):

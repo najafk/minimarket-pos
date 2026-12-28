@@ -156,9 +156,11 @@ def search_products(
 def list_products(
     category_id: Optional[int] = None,
     active_only: bool = True,
+    limit: Optional[int] = None,
+    offset: int = 0,
     db_path: DbPath = None,
 ) -> list[dict]:
-    """Mengambil daftar produk dengan filter opsional kategori dan status aktif."""
+    """Mengambil daftar produk dengan filter opsional kategori, status aktif, dan limit/offset."""
     conditions: list[str] = []
     params: list[Any] = []
     if active_only:
@@ -174,11 +176,180 @@ def list_products(
     """
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
-    sql += " ORDER BY p.nama ASC;"
+    sql += " ORDER BY p.nama ASC"
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend([int(limit), max(0, int(offset))])
+    sql += ";"
 
     with closing(database.get_connection(db_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+
+def get_tiers_map(
+    product_ids: Sequence[int],
+    db_path: DbPath = None,
+) -> dict[int, list[dict]]:
+    """Mengambil daftar harga grosir untuk banyak produk sekaligus dalam 1 query (anti N+1)."""
+    unique_ids = sorted({int(pid) for pid in product_ids})
+    if not unique_ids:
+        return {}
+
+    result: dict[int, list[dict]] = {pid: [] for pid in unique_ids}
+    # Chunk per 500 ID agar selalu aman dari batas SQLite MAX_VARIABLE_NUMBER
+    with closing(database.get_connection(db_path)) as conn:
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM product_tiers
+                WHERE product_id IN ({placeholders})
+                ORDER BY product_id ASC, min_qty ASC;
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                result[int(row["product_id"])].append(dict(row))
+    return result
+
+
+def query_products_page(
+    keyword: str = "",
+    category_id: Optional[int] = None,
+    active_only: bool = True,
+    low_stock_only: bool = False,
+    page: int = 1,
+    page_size: int = 100,
+    include_tiers: bool = True,
+    db_path: DbPath = None,
+) -> dict:
+    """Mengambil 1 halaman produk + total baris + harga grosir dalam 2-3 query cepat."""
+    safe_size = max(1, min(1000, int(page_size)))
+    safe_page = max(1, int(page))
+
+    conditions: list[str] = []
+    params: list[Any] = []
+    if active_only:
+        conditions.append("p.is_active = 1")
+    if category_id is not None:
+        conditions.append("p.category_id = ?")
+        params.append(category_id)
+    if low_stock_only:
+        conditions.append("p.stok <= p.stok_minimum")
+
+    cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
+    if cleaned_kw:
+        pattern = f"%{cleaned_kw}%"
+        conditions.append("(p.nama LIKE ? OR p.barcode LIKE ?)")
+        params.extend([pattern, pattern])
+
+    where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    with closing(database.get_connection(db_path)) as conn:
+        total_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM products p{where_sql};",
+                params,
+            ).fetchone()["cnt"]
+        )
+        total_pages = max(1, (total_count + safe_size - 1) // safe_size)
+        if safe_page > total_pages:
+            safe_page = total_pages
+        offset = (safe_page - 1) * safe_size
+
+        rows = conn.execute(
+            f"""
+            SELECT p.*, c.nama_kategori
+            FROM products p
+            LEFT JOIN categories c ON p.category_id = c.id
+            {where_sql}
+            ORDER BY p.nama ASC
+            LIMIT ? OFFSET ?;
+            """,
+            [*params, safe_size, offset],
+        ).fetchall()
+        items = [dict(row) for row in rows]
+
+        tiers_map: dict[int, list[dict]] = {}
+        if include_tiers and items:
+            pids = [int(it["id"]) for it in items]
+            placeholders = ",".join("?" for _ in pids)
+            tier_rows = conn.execute(
+                f"""
+                SELECT * FROM product_tiers
+                WHERE product_id IN ({placeholders})
+                ORDER BY product_id ASC, min_qty ASC;
+                """,
+                pids,
+            ).fetchall()
+            for tr in tier_rows:
+                tiers_map.setdefault(int(tr["product_id"]), []).append(dict(tr))
+
+        for it in items:
+            it["tiers"] = tiers_map.get(int(it["id"]), [])
+
+    return {
+        "items": items,
+        "total_count": total_count,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
+    }
+
+
+def get_product_counts(db_path: DbPath = None) -> dict:
+    """Mengambil statistik jumlah produk aktif, stok menipis, & stok habis dalam 1 query SQL."""
+    with closing(database.get_connection(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_active,
+                COALESCE(SUM(CASE WHEN stok <= stok_minimum THEN 1 ELSE 0 END), 0) AS low_stock,
+                COALESCE(SUM(CASE WHEN stok <= 0 THEN 1 ELSE 0 END), 0) AS out_of_stock
+            FROM products
+            WHERE is_active = 1;
+            """
+        ).fetchone()
+        return {
+            "total_active": int(row["total_active"]),
+            "low_stock": int(row["low_stock"]),
+            "out_of_stock": int(row["out_of_stock"]),
+        }
+
+
+def get_low_stock_summary(sample_limit: int = 4, db_path: DbPath = None) -> dict:
+    """Mengambil ringkasan alert stok menipis (jumlah + sampel nama) tanpa menarik ribuan baris."""
+    with closing(database.get_connection(db_path)) as conn:
+        counts = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS low_count,
+                COALESCE(SUM(CASE WHEN stok <= 0 THEN 1 ELSE 0 END), 0) AS out_count
+            FROM products
+            WHERE is_active = 1 AND stok <= stok_minimum;
+            """
+        ).fetchone()
+        low_count = int(counts["low_count"])
+        out_count = int(counts["out_count"])
+        sample_names: list[str] = []
+        if low_count > 0:
+            rows = conn.execute(
+                """
+                SELECT nama FROM products
+                WHERE is_active = 1 AND stok <= stok_minimum
+                ORDER BY (stok - stok_minimum) ASC, nama ASC
+                LIMIT ?;
+                """,
+                (max(1, int(sample_limit)),),
+            ).fetchall()
+            sample_names = [str(r["nama"]) for r in rows]
+        return {
+            "low_count": low_count,
+            "out_count": out_count,
+            "sample_names": sample_names,
+        }
 
 
 def create_product(
@@ -487,18 +658,26 @@ def adjust_stock(
             }
 
 
-def get_low_stock_products(db_path: DbPath = None) -> list[dict]:
-    """Mengambil produk aktif dengan ``stok <= stok_minimum``."""
+def get_low_stock_products(
+    limit: Optional[int] = None,
+    offset: int = 0,
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Mengambil produk aktif dengan ``stok <= stok_minimum`` (mendukung limit/offset)."""
+    sql = """
+        SELECT p.*, c.nama_kategori
+        FROM products p
+        LEFT JOIN categories c ON p.category_id = c.id
+        WHERE p.is_active = 1 AND p.stok <= p.stok_minimum
+        ORDER BY (p.stok - p.stok_minimum) ASC, p.nama ASC
+    """
+    params: list[Any] = []
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend([int(limit), max(0, int(offset))])
+    sql += ";"
     with closing(database.get_connection(db_path)) as conn:
-        rows = conn.execute(
-            """
-            SELECT p.*, c.nama_kategori
-            FROM products p
-            LEFT JOIN categories c ON p.category_id = c.id
-            WHERE p.is_active = 1 AND p.stok <= p.stok_minimum
-            ORDER BY (p.stok - p.stok_minimum) ASC, p.nama ASC;
-            """
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
 

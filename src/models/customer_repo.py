@@ -54,6 +54,23 @@ def list_customers(
         return [dict(row) for row in rows]
 
 
+def get_customer_summary(db_path: DbPath = None) -> dict:
+    """Mengambil jumlah pelanggan & total piutang aktif dalam 1 query SQL agregat."""
+    with closing(database.get_connection(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_customers,
+                COALESCE(SUM(total_utang), 0.0) AS total_piutang
+            FROM customers;
+            """
+        ).fetchone()
+        return {
+            "total_customers": int(row["total_customers"]),
+            "total_piutang": round(float(row["total_piutang"]), 2),
+        }
+
+
 def get_customer(customer_id: int, db_path: DbPath = None) -> Optional[dict]:
     """Mengambil satu pelanggan berdasarkan ID."""
     with closing(database.get_connection(db_path)) as conn:

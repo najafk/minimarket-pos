@@ -3,7 +3,7 @@
 from contextlib import closing
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -46,16 +46,23 @@ from src.ui.widgets import FlexDoubleSpinBox
 
 
 class SearchProductDialog(QDialog):
-    """Dialog pencarian produk real-time (F1) dengan navigasi panah atas/bawah + Enter."""
+    """Dialog pencarian produk real-time (F1) dengan debounce & SQL LIMIT untuk puluhan ribu barang."""
 
     def __init__(
         self,
         initial_keyword: str = "",
         parent: QWidget | None = None,
+        allow_out_of_stock: bool = False,
     ) -> None:
         super().__init__(parent)
         self.selected_product: Optional[dict] = None
+        self.allow_out_of_stock: bool = allow_out_of_stock
         self._results: list[dict] = []
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._load_results)
 
         self.setWindowTitle("Cari Produk (F1)")
         self.setMinimumSize(780, 480)
@@ -77,7 +84,7 @@ class SearchProductDialog(QDialog):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Cari nama barang atau barcode...")
         self.search_input.setText(initial_keyword)
-        self.search_input.textChanged.connect(self._load_results)
+        self.search_input.textChanged.connect(self._schedule_search)
         self.search_input.installEventFilter(self)
         layout.addWidget(self.search_input)
 
@@ -90,13 +97,16 @@ class SearchProductDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.Stretch
         )
-        for col in (0, 2, 3, 4, 5, 6):
+        col_widths = {0: 120, 2: 120, 3: 100, 4: 70, 5: 62, 6: 68}
+        for col, width in col_widths.items():
             self.table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.table.setColumnWidth(col, width)
         self.table.doubleClicked.connect(self._confirm_selection)
         self.table.installEventFilter(self)
         layout.addWidget(self.table, 1)
@@ -121,6 +131,9 @@ class SearchProductDialog(QDialog):
         self.search_input.setFocus()
         self.search_input.selectAll()
 
+    def _schedule_search(self) -> None:
+        self._search_timer.start()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.KeyPress:
             key = event.key()  # type: ignore[attr-defined]
@@ -131,6 +144,9 @@ class SearchProductDialog(QDialog):
                 self._move_selection(-1)
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if self._search_timer.isActive():
+                    self._search_timer.stop()
+                    self._load_results()
                 self._confirm_selection()
                 return True
             if key == Qt.Key.Key_Escape:
@@ -157,52 +173,56 @@ class SearchProductDialog(QDialog):
         if keyword:
             results = product_repo.search_products(keyword, active_only=True, limit=50)
         else:
-            results = product_repo.list_products(active_only=True)[:50]
+            results = product_repo.list_products(active_only=True, limit=50)
 
         self._results = results
-        self.table.setRowCount(len(results))
+        bg_out, fg_out = QColor(COLOR_STOCK_OUT_BG), QColor(COLOR_STOCK_OUT_FG)
+        bg_low, fg_low = QColor(COLOR_STOCK_LOW_BG), QColor(COLOR_STOCK_LOW_FG)
 
-        for row_idx, prod in enumerate(results):
-            is_curah = int(prod["is_curah"])
-            stok = float(prod["stok"])
-            stok_min = float(prod["stok_minimum"])
-            values = [
-                prod.get("barcode") or "-",
-                prod["nama"],
-                prod.get("nama_kategori") or "-",
-                format_rupiah(prod["harga_jual"]),
-                format_qty(stok, is_curah),
-                prod["satuan"],
-                "Curah" if is_curah else "Satuan",
-            ]
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(results))
+            for row_idx, prod in enumerate(results):
+                is_curah = int(prod["is_curah"])
+                stok = float(prod["stok"])
+                stok_min = float(prod["stok_minimum"])
+                values = (
+                    prod.get("barcode") or "-",
+                    prod["nama"],
+                    prod.get("nama_kategori") or "-",
+                    format_rupiah(prod["harga_jual"]),
+                    format_qty(stok, is_curah),
+                    prod["satuan"],
+                    "Curah" if is_curah else "Satuan",
+                )
 
-            row_bg: Optional[QColor] = None
-            row_fg: Optional[QColor] = None
-            if stok <= 0:
-                row_bg = QColor(COLOR_STOCK_OUT_BG)
-                row_fg = QColor(COLOR_STOCK_OUT_FG)
-            elif stok <= stok_min:
-                row_bg = QColor(COLOR_STOCK_LOW_BG)
-                row_fg = QColor(COLOR_STOCK_LOW_FG)
+                row_bg: Optional[QColor] = None
+                row_fg: Optional[QColor] = None
+                if stok <= 0:
+                    row_bg, row_fg = bg_out, fg_out
+                elif stok <= stok_min:
+                    row_bg, row_fg = bg_low, fg_low
 
-            for col_idx, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if col_idx in (3, 4):
-                    item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                elif col_idx in (5, 6):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if row_bg is not None:
-                    item.setBackground(row_bg)
-                if row_fg is not None:
-                    item.setForeground(row_fg)
-                self.table.setItem(row_idx, col_idx, item)
-            self.table.setRowHeight(row_idx, 32)
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx in (3, 4):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    elif col_idx in (5, 6):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if row_bg is not None:
+                        item.setBackground(row_bg)
+                    if row_fg is not None:
+                        item.setForeground(row_fg)
+                    self.table.setItem(row_idx, col_idx, item)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         if results:
             self.table.selectRow(0)
-            self.count_label.setText(f"Ditemukan {len(results)} produk aktif.")
+            suffix = " (maks. 50 hasil — persempit kata kunci jika belum muncul)" if len(results) >= 50 else ""
+            self.count_label.setText(f"Menampilkan {len(results)} produk aktif{suffix}.")
         elif keyword:
             self.count_label.setText(f"Produk dengan kata kunci '{keyword}' tidak ditemukan.")
         else:
@@ -220,7 +240,7 @@ class SearchProductDialog(QDialog):
             return
 
         chosen = self._results[row]
-        if float(chosen["stok"]) <= 0:
+        if not self.allow_out_of_stock and float(chosen["stok"]) <= 0:
             QMessageBox.warning(
                 self,
                 "Stok Habis",

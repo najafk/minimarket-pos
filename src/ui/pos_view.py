@@ -662,7 +662,7 @@ class PosView(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-        products = product_repo.list_products(active_only=True)[:12]
+        products = product_repo.list_products(active_only=True, limit=12)
         if not products:
             empty_box = QWidget()
             empty_box.setStyleSheet("background-color: #FFFFFF;")
@@ -672,14 +672,14 @@ class PosView(QWidget):
             empty_vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             msg = QLabel(
-                "Belum ada barang di database. Tambahkan produk baru atau import dari Excel/CSV."
+                "Belum ada barang di database. Tambahkan produk baru atau import dari Excel/CSV/PDF."
             )
             msg.setObjectName("MutedLabel")
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
             msg.setWordWrap(True)
             empty_vbox.addWidget(msg)
 
-            open_products_btn = QPushButton("Buka Master Barang / Import Excel")
+            open_products_btn = QPushButton("Buka Master Barang / Import")
             open_products_btn.setObjectName("PrimaryButton")
             open_products_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             open_products_btn.clicked.connect(
@@ -689,11 +689,12 @@ class PosView(QWidget):
             self.quick_grid_layout.addWidget(empty_box, 0, 0)
             return
 
+        tiers_map = product_repo.get_tiers_map([int(p["id"]) for p in products])
         cols = 3
         for idx, prod in enumerate(products):
             is_curah = int(prod["is_curah"])
             stok = float(prod["stok"])
-            tiers = product_repo.get_product_tiers(int(prod["id"]))
+            tiers = tiers_map.get(int(prod["id"]), [])
             tag = " [Curah]" if is_curah else (" [Grosir]" if tiers else "")
             text = (
                 f"{prod['nama']}{tag}\n"

@@ -6,9 +6,11 @@ untuk mengisi nama toko serta membuat akun Admin pertama.
 """
 
 from datetime import datetime
+import faulthandler
 import os
 from pathlib import Path
 import sys
+import threading
 import traceback
 from typing import Optional
 
@@ -18,6 +20,7 @@ if not getattr(sys, "frozen", False):
     if str(_ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(_ROOT_DIR))
 
+from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from src import database
@@ -26,6 +29,8 @@ from src.ui.login_window import LoginWindow
 from src.ui.main_window import MainWindow
 from src.ui.setup_dialog import SetupWizardDialog
 from src.ui.styles import APP_STYLESHEET
+
+_CRASH_LOG_FH = None
 
 
 def _is_writable_dir(directory: Path) -> bool:
@@ -67,8 +72,26 @@ def _configure_runtime_paths() -> None:
         database.DB_PATH = data_dir / "supermarket.db"
 
 
+def _write_error_log(tb_text: str) -> None:
+    try:
+        log_path = database.DATA_DIR / "error.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n[{datetime.now().isoformat(timespec='seconds')}]\n{tb_text}\n")
+    except OSError:
+        pass
+
+
 def _install_exception_hook() -> None:
-    """Mencatat error tak terduga ke `data/error.log` dan menampilkan pesan ramah di mode .exe."""
+    """Mencatat error Python/thread & crash native ke `data/error.log` / `data/crash.log` secara thread-safe."""
+    global _CRASH_LOG_FH
+    try:
+        crash_path = database.DATA_DIR / "crash.log"
+        crash_path.parent.mkdir(parents=True, exist_ok=True)
+        _CRASH_LOG_FH = crash_path.open("a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_FH, all_threads=True)
+    except OSError:
+        pass
 
     def _handle_exception(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
@@ -76,15 +99,11 @@ def _install_exception_hook() -> None:
             return
 
         tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        try:
-            log_path = database.DATA_DIR / "error.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"\n[{datetime.now().isoformat(timespec='seconds')}]\n{tb_text}\n")
-        except OSError:
-            pass
+        _write_error_log(tb_text)
 
-        if QApplication.instance() is not None:
+        app = QApplication.instance()
+        # PENTING: QMessageBox hanya boleh dipanggil dari GUI thread agar tidak memicu native crash/force-close
+        if app is not None and QThread.currentThread() == app.thread():
             QMessageBox.critical(
                 None,
                 "Terjadi Kesalahan Aplikasi",
@@ -96,7 +115,16 @@ def _install_exception_hook() -> None:
         else:
             sys.__excepthook__(exc_type, exc_value, exc_tb)
 
+    def _handle_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        tb_text = "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        )
+        _write_error_log(f"[Thread: {getattr(args.thread, 'name', 'unknown')}]\n{tb_text}")
+
     sys.excepthook = _handle_exception
+    threading.excepthook = _handle_thread_exception
 
 
 class AppController:

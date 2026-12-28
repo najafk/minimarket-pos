@@ -355,6 +355,79 @@ def run_tests() -> None:
         assert gula_pdf is not None and abs(float(gula_pdf["stok"]) - 12.5) < 1e-6 and int(gula_pdf["is_curah"]) == 1
         print("[PASS] 9. Import langsung dari file PDF (tabel + curah + skip baris Total) & ekspor ke .xlsx lulus")
 
+        # 10. Stress Test 10.000 Barang: Bulk Import O(N), Paginasi Master Barang, Stok, POS, & Background Thread
+        import time
+        from src.ui.pos_dialogs import SearchProductDialog
+        from src.ui.products_view import ImportExcelDialog
+
+        t0 = time.perf_counter()
+        bulk_rows = [
+            {
+                "row_number": i + 2,
+                "barcode": f"STRESS-{i:06d}",
+                "nama": f"Produk Stress Test {i:05d}",
+                "kategori": f"Kategori {i % 10}",
+                "satuan": "pcs",
+                "is_curah": 0,
+                "harga_beli": 5000.0,
+                "harga_jual": 6500.0,
+                "stok": float(i % 20),
+                "stok_minimum": 5.0,
+                "tiers": [(10.0, 6000.0)] if i % 5 == 0 else [],
+            }
+            for i in range(10_000)
+        ]
+        bulk_res = excel_import_service.import_parsed_rows(
+            parsed={"rows": bulk_rows, "errors": [], "detected_columns": ["barcode", "nama"]},
+            user_id=wizard.created_user["id"],
+            on_duplicate="update",
+            source_name="stress_10k.csv",
+        )
+        t_import = time.perf_counter() - t0
+        assert bulk_res["inserted"] == 10_000, f"Harusnya 10.000 inserted, dapat {bulk_res}"
+
+        # Uji render semua tab pada 10.000+ produk (harus instan, tidak Not Responding)
+        t_ui = time.perf_counter()
+        win.switch_page("products")
+        assert win.products_view.table.rowCount() == 100, "Paginasi default harus 100 baris/halaman"
+        assert win.products_view._total_count >= 10_000
+        assert win.products_view._total_pages >= 100
+        win.products_view._go_next_page()
+        assert win.products_view._current_page == 2
+        win.products_view.search_input.setText("STRESS-009876")
+        win.products_view._on_filter_changed()
+        assert win.products_view.table.rowCount() == 1
+        win.products_view.search_input.clear()
+        win.products_view._on_filter_changed()
+
+        win.switch_page("home")
+        win.switch_page("stock")
+        assert win.stock_view is not None
+        assert win.stock_view.product_combo.count() <= 201
+        assert win.stock_view.low_stock_table.rowCount() <= 200
+        win.switch_page("pos")
+
+        search_dlg = SearchProductDialog(initial_keyword="STRESS-005555")
+        assert search_dlg.table.rowCount() == 1
+        search_dlg.close()
+        t_ui_elapsed = time.perf_counter() - t_ui
+        assert t_ui_elapsed < 10.0, f"Render UI 10.000 produk terlalu lambat: {t_ui_elapsed:.2f}s"
+
+        # Uji ImportExcelDialog dengan background worker QThread (selesai bersih tanpa hang/crash)
+        imp_dlg = ImportExcelDialog(current_user=wizard.created_user)
+        imp_dlg.load_file_preview(pdf_path, synchronous=False)
+        deadline = time.perf_counter() + 10.0
+        while imp_dlg._worker is not None and time.perf_counter() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert len(imp_dlg._parsed_rows) == 2, "Background worker PDF harus selesai memuat 2 baris"
+        imp_dlg.close()
+
+        print(
+            f"[PASS] 10. Stress Test 10.000 produk lulus! "
+            f"(Import 10k: {t_import:.2f}s, Render semua tab + cari: {t_ui_elapsed:.2f}s)"
+        )
+
         win.close()
         win.deleteLater()
     finally:
@@ -364,7 +437,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 9 PENGUJIAN FRESH INSTALL, UI, LACI KASIR, & IMPORT PDF LULUS 100%!")
+    print("\nSEMUA 10 PENGUJIAN FRESH INSTALL, UI, LACI KASIR, PDF, & STRESS TEST 10.000 BARANG LULUS 100%!")
 
 
 if __name__ == "__main__":
