@@ -57,27 +57,20 @@ Saat aplikasi dibuka untuk pertama kalinya:
 
 ---
 
-## Mengaktifkan Mode Printer Thermal USB (`python-escpos`)
+## Mengaktifkan Printer Thermal & Laci Kasir (Cash Drawer RJ11)
 
-Secara default, aplikasi berjalan dalam mode **Simulasi** sehingga setiap struk disimpan ke `data/receipts/{nomor_struk}.txt` untuk memudahkan pengujian tanpa printer fisik.
+Secara default, aplikasi berjalan dalam mode **Simulasi** (menyimpan teks struk & log buka laci ke `data/receipts/`).
 
-### 1. Cek Vendor ID (VID) & Product ID (PID) Printer di Windows
-- **Via Device Manager:**
-  1. Hubungkan printer thermal USB lalu buka **Device Manager** (`Win + X` → *Device Manager*).
-  2. Cari printer di bagian **USB Serial Bus controllers** / **Printers** / **USB Printing Support**.
-  3. Klik kanan → **Properties** → tab **Details** → pilih properti **Hardware Ids**.
-  4. Catat kode `VID_xxxx` dan `PID_xxxx` (contoh: `USB\VID_0416&PID_5011` berarti Vendor ID `0x0416` dan Product ID `0x5011`).
-- **Via PowerShell:**
-  ```powershell
-  Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '^USB\\VID_' } | Select-Object FriendlyName, InstanceId
-  ```
-- *(Opsional jika `python-escpos` kesulitan mengakses USB langsung di Windows)*: Pasang driver **WinUSB** untuk printer thermal menggunakan tool **Zadig** agar `pyusb` dapat berkomunikasi langsung dengan perangkat USB.
+### 1. Cara Paling Mudah: Mode Printer Windows + Laci Kasir RJ11 *(Disarankan)*
+1. Pasang driver printer thermal Windows (Xprinter, Panda, Eppos, VSC, Epson, Iware, dll.) dan colokkan kabel **RJ11 laci kasir** ke port di belakang printer thermal.
+2. Login sebagai **Admin**, lalu buka **Pengaturan → 2. Printer Thermal & Laci Kasir**.
+3. Pada **Mode Koneksi**, pilih **Printer Windows — Pilih Nama Printer**, klik **Muat Printer Windows**, lalu pilih printer thermal Anda (tidak perlu mencari VID/PID maupun memasang Zadig).
+4. Pada **Aksi Saat Transaksi**, cukup pilih **Print Struk + Buka Laci Kasir (Jika Printer & Laci Terhubung RJ11)** — 1 pengaturan otomatis mencetak struk sekaligus membuka laci kasir.
+5. Pilih **Pin Laci RJ11** (standar **Pin 2**; gunakan **Pin 5** jika merek laci Anda memakai pin 5), lalu klik **Simpan Pengaturan** dan uji lewat **Tes Print + Buka Laci** atau **Tes Buka Laci Saja**.
+6. Di layar **Kasir (POS)**, kasir juga bisa membuka laci kasir secara manual kapan saja dengan menekan **`[F10] Buka Laci`**.
 
-### 2. Aktifkan dari Menu Pengaturan di Dalam Aplikasi
-1. Login sebagai **Admin**, lalu buka menu **Pengaturan → 2. Printer Thermal & Suara**.
-2. Ubah **Mode Cetak Struk** menjadi **Printer Thermal USB Langsung (python-escpos)**.
-3. Pilih lebar kertas (`58mm` atau `80mm`), masukkan **USB Vendor ID** dan **USB Product ID** (misal `0x0416` dan `0x5011`).
-4. Klik **Simpan Pengaturan Printer**, lalu uji dengan tombol **Tes Cetak Struk Contoh**.
+### 2. Alternatif: Mode USB Langsung (`python-escpos` via VID / PID)
+- Jika ingin menggunakan mode USB langsung, buka **Device Manager** (`Win + X` → *Device Manager*) → klik kanan printer → **Properties → Details → Hardware Ids** untuk melihat `VID_xxxx` dan `PID_xxxx` (misal `0x0416` dan `0x5011`), lalu masukkan pada menu **Pengaturan → 2. Printer Thermal & Laci Kasir** (pasang driver WinUSB via Zadig bila diperlukan).
 
 ---
 

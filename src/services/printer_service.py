@@ -1,6 +1,17 @@
-"""Layanan format & cetak struk thermal 58mm/80mm (mode simulasi file & USB python-escpos)."""
+"""Layanan cetak struk thermal 58mm/80mm & buka laci kasir (Cash Drawer RJ11).
 
+Mendukung 3 mode koneksi perangkat:
+1. ``simulate`` : Menyimpan teks struk & log laci kasir ke folder ``data/receipts/``.
+2. ``windows``  : Mengirim perintah RAW ESC/POS langsung ke Printer Windows (``winspool.drv``)
+                  sehingga tidak memerlukan Zadig/VID/PID dan langsung mendukung laci RJ11.
+3. ``usb``      : Mengirim perintah langsung lewat USB ``python-escpos`` (VID/PID).
+"""
+
+import ctypes
+from datetime import datetime
 from pathlib import Path
+import subprocess
+import sys
 import textwrap
 from typing import Any, Optional, Sequence, Union
 
@@ -18,7 +29,111 @@ DEFAULT_STORE_INFO: dict[str, str] = {
     "footer": "Terima kasih atas kunjungan Anda!\nBarang yg dibeli tdk dpt ditukar",
 }
 
+# Perintah ESC/POS standar Epson/Xprinter/Panda/VSC/Eppos
+ESCPOS_INIT: bytes = b"\x1b@"
+ESCPOS_CUT_PARTIAL: bytes = b"\x1dV\x42\x00"
+ESCPOS_DRAWER_PIN_2: bytes = b"\x1bp\x00\x19\xfa"  # ESC p 0 25 250 (Pin 2, standar)
+ESCPOS_DRAWER_PIN_5: bytes = b"\x1bp\x01\x19\xfa"  # ESC p 1 25 250 (Pin 5, alternatif)
+
 _LAST_RECEIPT: Optional[dict[str, Any]] = None
+
+
+def build_cash_drawer_pulse(pin: int = 2) -> bytes:
+    """Mengembalikan byte ESC/POS standar untuk memicu pembukaan laci kasir RJ11."""
+    if int(pin) == 2:
+        return ESCPOS_DRAWER_PIN_2
+    if int(pin) == 5:
+        return ESCPOS_DRAWER_PIN_5
+    raise ValueError(f"Pin laci kasir tidak valid: {pin}. Gunakan 2 atau 5.")
+
+
+def list_windows_printers() -> list[str]:
+    """Mengambil daftar nama printer yang terpasang di Windows (aman di OS non-Windows)."""
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Get-Printer | Select-Object -ExpandProperty Name",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return []
+        return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def _send_raw_windows_printer(
+    printer_name: str,
+    raw_bytes: bytes,
+    doc_name: str = "KasirMinimarket",
+) -> None:
+    """Mengirim byte RAW ESC/POS ke Printer Windows memakai winspool.drv bawaan OS."""
+    if not sys.platform.startswith("win"):
+        raise RuntimeError(
+            "Mode Printer Windows hanya tersedia saat aplikasi dijalankan di PC Windows."
+        )
+    cleaned_name = str(printer_name or "").strip()
+    if not cleaned_name:
+        raise ValueError("Nama Printer Windows belum dipilih.")
+
+    class _DocInfo1W(ctypes.Structure):
+        _fields_ = [
+            ("pDocName", ctypes.c_wchar_p),
+            ("pOutputFile", ctypes.c_wchar_p),
+            ("pDatatype", ctypes.c_wchar_p),
+        ]
+
+    winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)  # type: ignore[attr-defined]
+    handle = ctypes.c_void_p()
+
+    if not winspool.OpenPrinterW(ctypes.c_wchar_p(cleaned_name), ctypes.byref(handle), None):
+        err_code = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Printer Windows '{cleaned_name}' tidak dapat dibuka (kode {err_code})."
+        )
+
+    doc_started = False
+    page_started = False
+    try:
+        doc_info = _DocInfo1W(
+            pDocName=doc_name,
+            pOutputFile=None,
+            pDatatype="RAW",
+        )
+        job_id = winspool.StartDocPrinterW(handle, 1, ctypes.byref(doc_info))
+        if job_id == 0:
+            err_code = ctypes.get_last_error()
+            raise RuntimeError(f"StartDocPrinter gagal (kode {err_code}).")
+        doc_started = True
+
+        if not winspool.StartPagePrinter(handle):
+            err_code = ctypes.get_last_error()
+            raise RuntimeError(f"StartPagePrinter gagal (kode {err_code}).")
+        page_started = True
+
+        written = ctypes.c_uint32(0)
+        buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+        if not winspool.WritePrinter(handle, buf, len(raw_bytes), ctypes.byref(written)):
+            err_code = ctypes.get_last_error()
+            raise RuntimeError(f"WritePrinter gagal (kode {err_code}).")
+    finally:
+        if page_started:
+            winspool.EndPagePrinter(handle)
+        if doc_started:
+            winspool.EndDocPrinter(handle)
+        winspool.ClosePrinter(handle)
 
 
 def _format_money(value: float) -> str:
@@ -55,7 +170,9 @@ def _lr_line(left: str, right: str, width: int) -> str:
     if max_left <= 0:
         return right_str.rjust(width)
     if len(left_str) > max_left:
-        left_str = left_str[: max(1, max_left - 1)] + "." if max_left > 1 else left_str[:1]
+        left_str = (
+            left_str[: max(1, max_left - 1)] + "." if max_left > 1 else left_str[:1]
+        )
     gap = width - len(left_str) - len(right_str)
     return f"{left_str}{' ' * gap}{right_str}"
 
@@ -120,7 +237,12 @@ def format_receipt_text(
         harga_satuan = float(
             item.get("harga_jual_saat_itu", item.get("harga_satuan", 0.0))
         )
-        item_subtotal = float(item.get("subtotal", round(float(item.get("qty", 0.0)) * harga_satuan, 2)))
+        item_subtotal = float(
+            item.get(
+                "subtotal",
+                round(float(item.get("qty", 0.0)) * harga_satuan, 2),
+            )
+        )
 
         qty_part = f"{qty_str} {satuan}" if satuan else qty_str
         detail_left = f"  {qty_part} x {_format_money(harga_satuan)}"
@@ -142,7 +264,13 @@ def format_receipt_text(
     )
 
     lines.append(_lr_line("Subtotal", f"Rp {_format_money(subtotal)}", width))
-    lines.append(_lr_line("Diskon", f"-Rp {_format_money(diskon)}" if diskon > 0 else "Rp 0", width))
+    lines.append(
+        _lr_line(
+            "Diskon",
+            f"-Rp {_format_money(diskon)}" if diskon > 0 else "Rp 0",
+            width,
+        )
+    )
     lines.append(_lr_line("TOTAL", f"Rp {_format_money(total_harga)}", width))
     lines.append(sep_single)
 
@@ -163,6 +291,139 @@ def format_receipt_text(
     return "\n".join(lines) + "\n"
 
 
+def should_open_drawer_for_transaction(
+    transaction_data: dict,
+    drawer_mode: str = "print_only",
+    trigger: str = "cash_only",
+) -> bool:
+    """Menentukan apakah laci kasir perlu dibuka otomatis untuk transaksi tertentu."""
+    if drawer_mode not in ("print_and_drawer", "drawer_only"):
+        return False
+    if trigger == "all":
+        return True
+    metode = str(transaction_data.get("metode_bayar") or "").lower()
+    bayar = float(transaction_data.get("bayar") or 0.0)
+    if metode == "tunai":
+        return True
+    if metode == "bon" and bayar > 0:
+        return True
+    return False
+
+
+def open_cash_drawer(
+    mode: str = "simulate",
+    cash_drawer_pin: int = 2,
+    windows_printer_name: Optional[str] = None,
+    usb_vendor_id: Optional[int] = None,
+    usb_product_id: Optional[int] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+) -> dict:
+    """Mengirim sinyal buka laci kasir (Cash Drawer RJ11 via printer thermal)."""
+    if mode not in ("simulate", "windows", "usb"):
+        raise ValueError(
+            f"Mode printer tidak valid: {mode}. Gunakan 'simulate', 'windows', atau 'usb'."
+        )
+    pulse = build_cash_drawer_pulse(cash_drawer_pin)
+
+    if mode == "simulate":
+        target_dir = (
+            Path(output_dir) if output_dir is not None else (database.DATA_DIR / "receipts")
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        log_file = target_dir / "cash_drawer_log.txt"
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] SIMULASI BUKA LACI KASIR (RJ11 Pin {cash_drawer_pin})\n")
+        return {
+            "success": True,
+            "mode": "simulate",
+            "drawer_opened": True,
+            "file_path": str(log_file),
+            "message": f"Simulasi buka laci kasir (RJ11 Pin {cash_drawer_pin}) dicatat di {log_file}",
+        }
+
+    if mode == "windows":
+        if not windows_printer_name:
+            return {
+                "success": False,
+                "mode": "windows",
+                "drawer_opened": False,
+                "file_path": None,
+                "message": "Nama Printer Windows belum dipilih di menu Pengaturan.",
+            }
+        try:
+            _send_raw_windows_printer(
+                windows_printer_name,
+                ESCPOS_INIT + pulse,
+                doc_name="Buka Laci Kasir",
+            )
+            return {
+                "success": True,
+                "mode": "windows",
+                "drawer_opened": True,
+                "file_path": None,
+                "message": (
+                    f"Sinyal buka laci kasir (Pin {cash_drawer_pin}) berhasil dikirim "
+                    f"ke printer '{windows_printer_name}'."
+                ),
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "mode": "windows",
+                "drawer_opened": False,
+                "file_path": None,
+                "message": f"Gagal membuka laci via Printer Windows '{windows_printer_name}': {exc}",
+            }
+
+    # Mode USB (python-escpos)
+    if usb_vendor_id is None or usb_product_id is None:
+        return {
+            "success": False,
+            "mode": "usb",
+            "drawer_opened": False,
+            "file_path": None,
+            "message": "USB Vendor ID dan Product ID printer belum dikonfigurasi.",
+        }
+
+    try:
+        from escpos.printer import Usb  # type: ignore[import-not-found]
+    except ImportError:
+        return {
+            "success": False,
+            "mode": "usb",
+            "drawer_opened": False,
+            "file_path": None,
+            "message": "Library python-escpos belum terpasang.",
+        }
+
+    printer = None
+    try:
+        printer = Usb(usb_vendor_id, usb_product_id)
+        printer.cashdraw(int(cash_drawer_pin))
+        return {
+            "success": True,
+            "mode": "usb",
+            "drawer_opened": True,
+            "file_path": None,
+            "message": f"Sinyal buka laci kasir (Pin {cash_drawer_pin}) berhasil dikirim via USB.",
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "mode": "usb",
+            "drawer_opened": False,
+            "file_path": None,
+            "message": f"Gagal membuka laci kasir via USB: {exc}",
+        }
+    finally:
+        if printer is not None and hasattr(printer, "close"):
+            try:
+                printer.close()
+            except Exception:
+                pass
+
+
 def print_receipt(
     transaction_data: dict,
     items: Sequence[dict],
@@ -171,13 +432,18 @@ def print_receipt(
     paper_width: int = 58,
     usb_vendor_id: Optional[int] = None,
     usb_product_id: Optional[int] = None,
+    windows_printer_name: Optional[str] = None,
+    open_drawer: bool = False,
+    cash_drawer_pin: int = 2,
     output_dir: Optional[Union[str, Path]] = None,
 ) -> dict:
-    """Mencetak struk ke file simulasi (``data/receipts/{nomor_struk}.txt``) atau printer USB."""
+    """Mencetak struk thermal (Simulasi / Printer Windows / USB) + opsional buka laci kasir RJ11."""
     global _LAST_RECEIPT
 
-    if mode not in ("simulate", "usb"):
-        raise ValueError(f"Mode printer tidak valid: {mode}. Gunakan 'simulate' atau 'usb'.")
+    if mode not in ("simulate", "windows", "usb"):
+        raise ValueError(
+            f"Mode printer tidak valid: {mode}. Gunakan 'simulate', 'windows', atau 'usb'."
+        )
 
     receipt_text = format_receipt_text(
         transaction_data=transaction_data,
@@ -185,6 +451,7 @@ def print_receipt(
         store_info=store_info,
         paper_width=paper_width,
     )
+    drawer_pulse = build_cash_drawer_pulse(cash_drawer_pin) if open_drawer else b""
 
     _LAST_RECEIPT = {
         "transaction_data": dict(transaction_data),
@@ -192,6 +459,7 @@ def print_receipt(
         "store_info": dict(store_info) if store_info is not None else None,
         "paper_width": paper_width,
         "mode": mode,
+        "windows_printer_name": windows_printer_name,
         "usb_vendor_id": usb_vendor_id,
         "usb_product_id": usb_product_id,
         "output_dir": output_dir,
@@ -200,18 +468,77 @@ def print_receipt(
     nomor_struk = str(transaction_data.get("nomor_struk") or "STRUK").replace("/", "_")
 
     if mode == "simulate":
-        target_dir = Path(output_dir) if output_dir is not None else (database.DATA_DIR / "receipts")
+        target_dir = (
+            Path(output_dir) if output_dir is not None else (database.DATA_DIR / "receipts")
+        )
         target_dir.mkdir(parents=True, exist_ok=True)
         file_path = target_dir / f"{nomor_struk}.txt"
-        file_path.write_text(receipt_text, encoding="utf-8")
+        sim_content = receipt_text
+        if open_drawer:
+            sim_content += f"[SIMULASI] Sinyal Buka Laci Kasir (RJ11 Pin {cash_drawer_pin})\n"
+        file_path.write_text(sim_content, encoding="utf-8")
+        drawer_note = (
+            f" + simulasi buka laci (Pin {cash_drawer_pin})" if open_drawer else ""
+        )
         return {
             "success": True,
             "mode": "simulate",
             "paper_width": paper_width,
+            "drawer_opened": bool(open_drawer),
             "file_path": str(file_path),
             "text": receipt_text,
-            "message": f"Struk simulasi disimpan ke {file_path}",
+            "message": f"Struk simulasi disimpan ke {file_path}{drawer_note}",
         }
+
+    if mode == "windows":
+        if not windows_printer_name:
+            return {
+                "success": False,
+                "mode": "windows",
+                "paper_width": paper_width,
+                "drawer_opened": False,
+                "file_path": None,
+                "text": receipt_text,
+                "message": "Nama Printer Windows belum dipilih di menu Pengaturan.",
+            }
+        try:
+            raw_payload = (
+                ESCPOS_INIT
+                + receipt_text.encode("cp437", errors="replace")
+                + b"\n\n\n"
+                + ESCPOS_CUT_PARTIAL
+                + drawer_pulse
+            )
+            _send_raw_windows_printer(
+                windows_printer_name,
+                raw_payload,
+                doc_name=f"Struk {nomor_struk}",
+            )
+            drawer_note = (
+                f" & laci kasir (Pin {cash_drawer_pin}) dibuka" if open_drawer else ""
+            )
+            return {
+                "success": True,
+                "mode": "windows",
+                "paper_width": paper_width,
+                "drawer_opened": bool(open_drawer),
+                "file_path": None,
+                "text": receipt_text,
+                "message": (
+                    f"Struk {nomor_struk} berhasil dicetak ke '{windows_printer_name}'"
+                    f"{drawer_note}."
+                ),
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "mode": "windows",
+                "paper_width": paper_width,
+                "drawer_opened": False,
+                "file_path": None,
+                "text": receipt_text,
+                "message": f"Gagal mencetak ke Printer Windows '{windows_printer_name}': {exc}",
+            }
 
     # Mode USB (python-escpos) — aman dari crash jika library / perangkat tidak tersedia
     if usb_vendor_id is None or usb_product_id is None:
@@ -219,11 +546,12 @@ def print_receipt(
             "success": False,
             "mode": "usb",
             "paper_width": paper_width,
+            "drawer_opened": False,
             "file_path": None,
             "text": receipt_text,
             "message": (
                 "USB Vendor ID dan Product ID printer belum dikonfigurasi. "
-                "Periksa pengaturan printer USB di panduan README."
+                "Atur di menu Pengaturan → Printer Thermal & Laci Kasir."
             ),
         }
 
@@ -234,6 +562,7 @@ def print_receipt(
             "success": False,
             "mode": "usb",
             "paper_width": paper_width,
+            "drawer_opened": False,
             "file_path": None,
             "text": receipt_text,
             "message": (
@@ -248,19 +577,26 @@ def print_receipt(
         printer.text(receipt_text)
         printer.text("\n\n")
         printer.cut()
+        if open_drawer:
+            printer.cashdraw(int(cash_drawer_pin))
+        drawer_note = (
+            f" & laci kasir (Pin {cash_drawer_pin}) dibuka" if open_drawer else ""
+        )
         return {
             "success": True,
             "mode": "usb",
             "paper_width": paper_width,
+            "drawer_opened": bool(open_drawer),
             "file_path": None,
             "text": receipt_text,
-            "message": f"Struk {nomor_struk} berhasil dicetak ke printer thermal USB.",
+            "message": f"Struk {nomor_struk} berhasil dicetak ke printer thermal USB{drawer_note}.",
         }
     except Exception as exc:
         return {
             "success": False,
             "mode": "usb",
             "paper_width": paper_width,
+            "drawer_opened": False,
             "file_path": None,
             "text": receipt_text,
             "message": f"Gagal mencetak ke printer USB: {exc}",
@@ -273,6 +609,74 @@ def print_receipt(
                 pass
 
 
+def execute_checkout_hardware(
+    transaction_data: dict,
+    items: Sequence[dict],
+    config: dict,
+    output_dir: Optional[Union[str, Path]] = None,
+) -> dict:
+    """Menjalankan aksi printer thermal & laci kasir sesuai konfigurasi toko saat checkout."""
+    global _LAST_RECEIPT
+
+    mode = str(config.get("mode", "simulate"))
+    paper_width = int(config.get("paper_width", 58))
+    windows_printer_name = config.get("windows_printer_name") or None
+    usb_vendor_id = config.get("usb_vendor_id")
+    usb_product_id = config.get("usb_product_id")
+    store_info = config.get("store_info")
+    drawer_mode = str(config.get("drawer_mode", "print_only"))
+    pin = int(config.get("cash_drawer_pin", 2))
+    trigger = str(config.get("cash_drawer_trigger", "cash_only"))
+
+    open_drawer = should_open_drawer_for_transaction(
+        transaction_data, drawer_mode=drawer_mode, trigger=trigger
+    )
+
+    if drawer_mode == "drawer_only":
+        # Tetap simpan payload struk terakhir agar [F9] Cetak Ulang tetap bisa mencetak jika dibutuhkan
+        _LAST_RECEIPT = {
+            "transaction_data": dict(transaction_data),
+            "items": [dict(i) for i in items],
+            "store_info": dict(store_info) if store_info is not None else None,
+            "paper_width": paper_width,
+            "mode": mode,
+            "windows_printer_name": windows_printer_name,
+            "usb_vendor_id": usb_vendor_id,
+            "usb_product_id": usb_product_id,
+            "output_dir": output_dir,
+        }
+        if open_drawer:
+            return open_cash_drawer(
+                mode=mode,
+                cash_drawer_pin=pin,
+                windows_printer_name=windows_printer_name,
+                usb_vendor_id=usb_vendor_id,
+                usb_product_id=usb_product_id,
+                output_dir=output_dir,
+            )
+        return {
+            "success": True,
+            "mode": mode,
+            "drawer_opened": False,
+            "file_path": None,
+            "message": "Transaksi disimpan (mode hanya buka laci: laci tidak dibuka untuk metode non-tunai).",
+        }
+
+    return print_receipt(
+        transaction_data=transaction_data,
+        items=items,
+        store_info=store_info,
+        mode=mode,
+        paper_width=paper_width,
+        usb_vendor_id=usb_vendor_id,
+        usb_product_id=usb_product_id,
+        windows_printer_name=windows_printer_name,
+        open_drawer=open_drawer,
+        cash_drawer_pin=pin,
+        output_dir=output_dir,
+    )
+
+
 def get_last_receipt() -> Optional[dict[str, Any]]:
     """Mengembalikan payload struk terakhir yang dicetak pada sesi ini."""
     return _LAST_RECEIPT
@@ -283,14 +687,16 @@ def reprint_last_receipt(
     paper_width: Optional[int] = None,
     usb_vendor_id: Optional[int] = None,
     usb_product_id: Optional[int] = None,
+    windows_printer_name: Optional[str] = None,
     output_dir: Optional[Union[str, Path]] = None,
 ) -> dict:
-    """Mencetak ulang struk terakhir yang pernah diproses oleh ``print_receipt``."""
+    """Mencetak ulang struk terakhir (tanpa membuka laci kasir ulang)."""
     if _LAST_RECEIPT is None:
         return {
             "success": False,
             "mode": mode or "simulate",
             "paper_width": paper_width or 58,
+            "drawer_opened": False,
             "file_path": None,
             "text": "",
             "message": "Belum ada struk transaksi terakhir untuk dicetak ulang.",
@@ -312,6 +718,12 @@ def reprint_last_receipt(
             if usb_product_id is not None
             else _LAST_RECEIPT["usb_product_id"]
         ),
+        windows_printer_name=(
+            windows_printer_name
+            if windows_printer_name is not None
+            else _LAST_RECEIPT.get("windows_printer_name")
+        ),
+        open_drawer=False,
         output_dir=(
             output_dir if output_dir is not None else _LAST_RECEIPT["output_dir"]
         ),

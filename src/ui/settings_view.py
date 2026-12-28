@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -130,7 +131,7 @@ class AddUserDialog(QDialog):
 
 
 class SettingsView(QWidget):
-    """Halaman Pengaturan Admin: Profil Toko, Printer Thermal, dan Kelola Akun."""
+    """Halaman Pengaturan Admin: Profil Toko, Printer Thermal & Laci Kasir, dan Kelola Akun."""
 
     config_updated = Signal(dict)
 
@@ -149,13 +150,13 @@ class SettingsView(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
 
-        title = QLabel("Pengaturan Toko, Printer & Akun")
+        title = QLabel("Pengaturan Toko, Printer, Laci Kasir & Akun")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Ubah identitas toko pada struk, konfigurasi printer thermal USB 58mm/80mm, "
+            "Ubah identitas toko pada struk, atur printer thermal + laci kasir (RJ11), "
             "dan kelola akun kasir langsung dari aplikasi."
         )
         subtitle.setObjectName("MutedLabel")
@@ -164,7 +165,7 @@ class SettingsView(QWidget):
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_store_tab(), "1. Profil Toko && Struk")
-        self.tabs.addTab(self._build_printer_tab(), "2. Printer Thermal && Suara")
+        self.tabs.addTab(self._build_printer_tab(), "2. Printer Thermal && Laci Kasir")
         self.tabs.addTab(self._build_users_tab(), "3. Kelola Akun (Admin && Kasir)")
         layout.addWidget(self.tabs, 1)
 
@@ -205,67 +206,150 @@ class SettingsView(QWidget):
         return tab
 
     def _build_printer_tab(self) -> QWidget:
+        outer = QWidget()
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
         tab = QWidget()
         vbox = QVBoxLayout(tab)
-        vbox.setContentsMargins(14, 14, 14, 14)
-        vbox.setSpacing(12)
+        vbox.setContentsMargins(14, 12, 14, 12)
+        vbox.setSpacing(10)
 
-        group = QGroupBox("Pengaturan Printer Thermal (58mm / 80mm)")
-        form = QFormLayout(group)
-        form.setSpacing(10)
+        # === 1. Koneksi Printer Thermal ===
+        printer_group = QGroupBox("Koneksi Printer Thermal (58mm / 80mm)")
+        p_form = QFormLayout(printer_group)
+        p_form.setSpacing(8)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Simulasi File Struk (Simpan ke folder data/receipts/)", "simulate")
-        self.mode_combo.addItem("Printer Thermal USB Langsung (python-escpos)", "usb")
+        self.mode_combo.addItem(
+            "Simulasi File Struk (Simpan ke folder data/receipts/)", "simulate"
+        )
+        self.mode_combo.addItem(
+            "Printer Windows — Pilih Nama Printer (Direkomendasikan, tanpa VID/PID)",
+            "windows",
+        )
+        self.mode_combo.addItem(
+            "Printer Thermal USB Langsung (python-escpos via VID/PID)", "usb"
+        )
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+
+        win_printer_row = QHBoxLayout()
+        win_printer_row.setSpacing(6)
+        self.win_printer_combo = QComboBox()
+        self.win_printer_combo.setEditable(True)
+        self.win_printer_combo.lineEdit().setPlaceholderText(
+            "Pilih atau ketik nama printer Windows (mis. POS-58 / XP-58 / EPSON TM-T82)"
+        )
+        self.detect_printer_btn = QPushButton("Muat Printer Windows")
+        self.detect_printer_btn.clicked.connect(self._load_windows_printers)
+        win_printer_row.addWidget(self.win_printer_combo, 1)
+        win_printer_row.addWidget(self.detect_printer_btn)
 
         self.paper_combo = QComboBox()
         self.paper_combo.addItem("58 mm (32 karakter/baris)", 58)
         self.paper_combo.addItem("80 mm (48 karakter/baris)", 80)
 
+        usb_row = QHBoxLayout()
+        usb_row.setSpacing(8)
         self.vid_input = QLineEdit()
-        self.vid_input.setPlaceholderText("Format hex, misal: 0x0416 (lihat Device Manager)")
-
+        self.vid_input.setPlaceholderText("VID hex, mis. 0x0416")
         self.pid_input = QLineEdit()
-        self.pid_input.setPlaceholderText("Format hex, misal: 0x5011 (lihat Device Manager)")
+        self.pid_input.setPlaceholderText("PID hex, mis. 0x5011")
+        usb_row.addWidget(QLabel("VID:"))
+        usb_row.addWidget(self.vid_input, 1)
+        usb_row.addWidget(QLabel("PID:"))
+        usb_row.addWidget(self.pid_input, 1)
+
+        p_form.addRow("Mode Koneksi:", self.mode_combo)
+        p_form.addRow("Printer Windows:", win_printer_row)
+        p_form.addRow("Lebar Kertas:", self.paper_combo)
+        p_form.addRow("USB VID / PID:", usb_row)
+        vbox.addWidget(printer_group)
+
+        # === 2. Pengaturan Laci Kasir (Cash Drawer RJ11) & Suara QRIS ===
+        drawer_group = QGroupBox("Laci Kasir (Cash Drawer RJ11) && Notifikasi Suara")
+        d_form = QFormLayout(drawer_group)
+        d_form.setSpacing(8)
+
+        self.drawer_mode_combo = QComboBox()
+        self.drawer_mode_combo.addItem(
+            "Print Struk + Buka Laci Kasir (Jika Printer & Laci Terhubung RJ11)",
+            "print_and_drawer",
+        )
+        self.drawer_mode_combo.addItem(
+            "Hanya Cetak Struk (Tanpa Buka Laci Kasir)",
+            "print_only",
+        )
+        self.drawer_mode_combo.addItem(
+            "Hanya Buka Laci Kasir (Tanpa Cetak Struk)",
+            "drawer_only",
+        )
+        self.drawer_mode_combo.currentIndexChanged.connect(self._on_drawer_mode_changed)
+
+        drawer_hint = QLabel(
+            "Jika laci kasir terhubung ke port RJ11 di belakang printer thermal, "
+            "cukup pilih 'Print Struk + Buka Laci Kasir' — 1 pengaturan otomatis mencetak "
+            "struk sekaligus membuka laci kasir (atau tekan [F10] di layar Kasir untuk buka manual)."
+        )
+        drawer_hint.setObjectName("MutedLabel")
+        drawer_hint.setWordWrap(True)
+
+        self.drawer_pin_combo = QComboBox()
+        self.drawer_pin_combo.addItem(
+            "Pin 2 — Standar (Xprinter, Epson, Panda, VSC, Eppos, Iware)", 2
+        )
+        self.drawer_pin_combo.addItem("Pin 5 — Alternatif", 5)
+
+        self.drawer_trigger_combo = QComboBox()
+        self.drawer_trigger_combo.addItem(
+            "Otomatis saat Tunai & Bon ber-DP (QRIS tidak buka laci)", "cash_only"
+        )
+        self.drawer_trigger_combo.addItem(
+            "Otomatis untuk Semua Transaksi (Tunai, QRIS, Bon)", "all"
+        )
 
         self.qris_sound_cb = QCheckBox(
             "Aktifkan notifikasi suara ding-dong & terbilang otomatis saat QRIS masuk"
         )
 
-        hint = QLabel(
-            "Tip Windows: Untuk melihat Vendor ID & Product ID printer USB, buka "
-            "Device Manager → klik kanan printer → Properties → Details → Hardware Ids "
-            "(contoh: VID_0416&PID_5011 berarti 0x0416 dan 0x5011)."
-        )
-        hint.setObjectName("MutedLabel")
-        hint.setWordWrap(True)
+        d_form.addRow("Aksi Saat Transaksi:", self.drawer_mode_combo)
+        d_form.addRow("", drawer_hint)
+        d_form.addRow("Pin Laci RJ11:", self.drawer_pin_combo)
+        d_form.addRow("Pemicu Buka Laci:", self.drawer_trigger_combo)
+        d_form.addRow("Suara QRIS:", self.qris_sound_cb)
+        vbox.addWidget(drawer_group)
+        vbox.addStretch(1)
 
-        form.addRow("Mode Cetak Struk:", self.mode_combo)
-        form.addRow("Lebar Kertas:", self.paper_combo)
-        form.addRow("USB Vendor ID:", self.vid_input)
-        form.addRow("USB Product ID:", self.pid_input)
-        form.addRow("Notifikasi QRIS:", self.qris_sound_cb)
-        form.addRow("", hint)
-        vbox.addWidget(group)
+        scroll.setWidget(tab)
+        outer_layout.addWidget(scroll, 1)
 
+        # === 3. Tombol Simpan & Tes Perangkat (Selalu Terlihat di Bawah) ===
         btn_row = QHBoxLayout()
-        save_btn = QPushButton("Simpan Pengaturan Printer")
+        btn_row.setContentsMargins(14, 8, 14, 10)
+        btn_row.setSpacing(8)
+        save_btn = QPushButton("Simpan Pengaturan")
         save_btn.setObjectName("PrimaryButton")
         save_btn.setMinimumHeight(36)
         save_btn.clicked.connect(self._handle_save_config)
 
-        test_btn = QPushButton("Tes Cetak Struk Contoh")
-        test_btn.setObjectName("SuccessButton")
-        test_btn.setMinimumHeight(36)
-        test_btn.clicked.connect(self._handle_test_print)
+        test_combo_btn = QPushButton("Tes Print + Buka Laci")
+        test_combo_btn.setObjectName("SuccessButton")
+        test_combo_btn.setMinimumHeight(36)
+        test_combo_btn.clicked.connect(self._handle_test_print)
+
+        test_drawer_btn = QPushButton("Tes Buka Laci Saja")
+        test_drawer_btn.setObjectName("WarningButton")
+        test_drawer_btn.setMinimumHeight(36)
+        test_drawer_btn.clicked.connect(self._handle_test_drawer)
 
         btn_row.addWidget(save_btn)
-        btn_row.addWidget(test_btn)
+        btn_row.addWidget(test_combo_btn)
+        btn_row.addWidget(test_drawer_btn)
         btn_row.addStretch(1)
-        vbox.addLayout(btn_row)
-        vbox.addStretch(1)
-        return tab
+        outer_layout.addLayout(btn_row)
+        return outer
 
     def _build_users_tab(self) -> QWidget:
         tab = QWidget()
@@ -314,6 +398,37 @@ class SettingsView(QWidget):
         vbox.addWidget(self.users_table, 1)
         return tab
 
+    def _load_windows_printers(self, silent: bool = False) -> None:
+        current_text = self.win_printer_combo.currentText().strip()
+        printers = printer_service.list_windows_printers()
+        self.win_printer_combo.blockSignals(True)
+        self.win_printer_combo.clear()
+        for name in printers:
+            self.win_printer_combo.addItem(name)
+        if current_text:
+            idx = self.win_printer_combo.findText(current_text)
+            if idx >= 0:
+                self.win_printer_combo.setCurrentIndex(idx)
+            else:
+                self.win_printer_combo.setEditText(current_text)
+        self.win_printer_combo.blockSignals(False)
+
+        if not silent:
+            if printers:
+                QMessageBox.information(
+                    self,
+                    "Printer Windows Terdeteksi",
+                    f"Ditemukan {len(printers)} printer di Windows:\n• "
+                    + "\n• ".join(printers),
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Daftar Printer Windows",
+                    "Tidak ada printer Windows terdeteksi otomatis. "
+                    "Pastikan driver printer thermal sudah terpasang, atau ketik nama printernya secara manual.",
+                )
+
     def refresh_data(self) -> None:
         self._config = config_service.load_config()
         store = self._config.get("store_info") or {}
@@ -326,20 +441,62 @@ class SettingsView(QWidget):
         mode_idx = self.mode_combo.findData(self._config.get("mode", "simulate"))
         if mode_idx >= 0:
             self.mode_combo.setCurrentIndex(mode_idx)
+
+        self._load_windows_printers(silent=True)
+        saved_win_printer = str(self._config.get("windows_printer_name") or "").strip()
+        if saved_win_printer:
+            idx = self.win_printer_combo.findText(saved_win_printer)
+            if idx >= 0:
+                self.win_printer_combo.setCurrentIndex(idx)
+            else:
+                self.win_printer_combo.setEditText(saved_win_printer)
+
         paper_idx = self.paper_combo.findData(int(self._config.get("paper_width", 58)))
         if paper_idx >= 0:
             self.paper_combo.setCurrentIndex(paper_idx)
 
         self.vid_input.setText(config_service.format_usb_id(self._config.get("usb_vendor_id")))
         self.pid_input.setText(config_service.format_usb_id(self._config.get("usb_product_id")))
+
+        drawer_idx = self.drawer_mode_combo.findData(
+            self._config.get("drawer_mode", "print_only")
+        )
+        if drawer_idx >= 0:
+            self.drawer_mode_combo.setCurrentIndex(drawer_idx)
+
+        pin_idx = self.drawer_pin_combo.findData(
+            int(self._config.get("cash_drawer_pin", 2))
+        )
+        if pin_idx >= 0:
+            self.drawer_pin_combo.setCurrentIndex(pin_idx)
+
+        trig_idx = self.drawer_trigger_combo.findData(
+            self._config.get("cash_drawer_trigger", "cash_only")
+        )
+        if trig_idx >= 0:
+            self.drawer_trigger_combo.setCurrentIndex(trig_idx)
+
         self.qris_sound_cb.setChecked(bool(self._config.get("qris_sound_enabled", True)))
         self._on_mode_changed()
+        self._on_drawer_mode_changed()
         self._load_users_table()
 
     def _on_mode_changed(self) -> None:
-        is_usb = self.mode_combo.currentData() == "usb"
+        mode = self.mode_combo.currentData()
+        is_windows = mode == "windows"
+        is_usb = mode == "usb"
+        self.win_printer_combo.setEnabled(is_windows)
+        self.detect_printer_btn.setEnabled(is_windows)
         self.vid_input.setEnabled(is_usb)
         self.pid_input.setEnabled(is_usb)
+
+    def _on_drawer_mode_changed(self) -> None:
+        drawer_enabled = self.drawer_mode_combo.currentData() in (
+            "print_and_drawer",
+            "drawer_only",
+        )
+        self.drawer_pin_combo.setEnabled(drawer_enabled)
+        self.drawer_trigger_combo.setEnabled(drawer_enabled)
 
     def _collect_config(self) -> dict:
         store_name = self.store_name_input.text().strip()
@@ -347,9 +504,18 @@ class SettingsView(QWidget):
             raise ValueError("Nama Toko wajib diisi.")
 
         mode = str(self.mode_combo.currentData())
+        win_printer = self.win_printer_combo.currentText().strip()
         paper_width = int(self.paper_combo.currentData())
         vid = config_service.parse_usb_id(self.vid_input.text().strip())
         pid = config_service.parse_usb_id(self.pid_input.text().strip())
+        drawer_mode = str(self.drawer_mode_combo.currentData())
+        drawer_pin = int(self.drawer_pin_combo.currentData())
+        drawer_trigger = str(self.drawer_trigger_combo.currentData())
+
+        if mode == "windows" and not win_printer:
+            raise ValueError(
+                "Untuk mode Printer Windows, pilih atau ketik Nama Printer Windows terlebih dahulu."
+            )
         if mode == "usb" and (vid is None or pid is None):
             raise ValueError(
                 "Untuk mode Printer USB, isi USB Vendor ID dan Product ID terlebih dahulu."
@@ -357,9 +523,13 @@ class SettingsView(QWidget):
 
         return {
             "mode": mode,
+            "windows_printer_name": win_printer,
             "paper_width": paper_width,
             "usb_vendor_id": vid,
             "usb_product_id": pid,
+            "drawer_mode": drawer_mode,
+            "cash_drawer_pin": drawer_pin,
+            "cash_drawer_trigger": drawer_trigger,
             "qris_sound_enabled": self.qris_sound_cb.isChecked(),
             "store_info": {
                 "nama": store_name,
@@ -387,7 +557,7 @@ class SettingsView(QWidget):
         QMessageBox.information(
             self,
             "Pengaturan Tersimpan",
-            "Pengaturan toko & printer berhasil disimpan dan langsung aktif.",
+            "Pengaturan toko, printer thermal, dan laci kasir berhasil disimpan dan langsung aktif.",
         )
 
     def _handle_test_print(self) -> None:
@@ -420,6 +590,7 @@ class SettingsView(QWidget):
             }
         ]
 
+        open_drawer = cfg["drawer_mode"] in ("print_and_drawer", "drawer_only")
         res = printer_service.print_receipt(
             transaction_data=sample_trx,
             items=sample_items,
@@ -428,11 +599,33 @@ class SettingsView(QWidget):
             paper_width=cfg["paper_width"],
             usb_vendor_id=cfg["usb_vendor_id"],
             usb_product_id=cfg["usb_product_id"],
+            windows_printer_name=cfg["windows_printer_name"] or None,
+            open_drawer=open_drawer,
+            cash_drawer_pin=cfg["cash_drawer_pin"],
         )
         if res["success"]:
-            QMessageBox.information(self, "Tes Cetak Berhasil", res["message"])
+            QMessageBox.information(self, "Tes Printer & Laci Berhasil", res["message"])
         else:
-            QMessageBox.warning(self, "Tes Cetak Gagal", res["message"])
+            QMessageBox.warning(self, "Tes Printer & Laci Gagal", res["message"])
+
+    def _handle_test_drawer(self) -> None:
+        try:
+            cfg = self._collect_config()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validasi Laci Kasir", str(exc))
+            return
+
+        res = printer_service.open_cash_drawer(
+            mode=cfg["mode"],
+            cash_drawer_pin=cfg["cash_drawer_pin"],
+            windows_printer_name=cfg["windows_printer_name"] or None,
+            usb_vendor_id=cfg["usb_vendor_id"],
+            usb_product_id=cfg["usb_product_id"],
+        )
+        if res["success"]:
+            QMessageBox.information(self, "Tes Buka Laci Berhasil", res["message"])
+        else:
+            QMessageBox.warning(self, "Tes Buka Laci Gagal", res["message"])
 
     def _load_users_table(self) -> None:
         users = user_repo.list_users()

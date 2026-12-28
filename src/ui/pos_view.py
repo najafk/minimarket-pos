@@ -60,6 +60,7 @@ class PosView(QWidget):
 
     transaction_completed = Signal(dict)
     reprint_requested = Signal()
+    open_drawer_requested = Signal()
     navigate_requested = Signal(str)
 
     COL_NO = 0
@@ -188,6 +189,12 @@ class PosView(QWidget):
         self.edit_qty_btn.setMinimumHeight(28)
         self.edit_qty_btn.clicked.connect(self._edit_selected_qty)
 
+        self.open_drawer_btn = QPushButton("[F10] Buka Laci")
+        self.open_drawer_btn.setObjectName("WarningButton")
+        self.open_drawer_btn.setMinimumHeight(28)
+        self.open_drawer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_drawer_btn.clicked.connect(self._handle_open_drawer)
+
         self.clear_btn = QPushButton("[Esc] Kosongkan Keranjang")
         self.clear_btn.setObjectName("DangerButton")
         self.clear_btn.setMinimumHeight(28)
@@ -195,6 +202,7 @@ class PosView(QWidget):
 
         shortcut_row.addWidget(self.search_btn)
         shortcut_row.addWidget(self.edit_qty_btn)
+        shortcut_row.addWidget(self.open_drawer_btn)
         shortcut_row.addStretch(1)
         shortcut_row.addWidget(self.clear_btn)
 
@@ -591,6 +599,10 @@ class PosView(QWidget):
         self.shortcut_reprint = QShortcut(QKeySequence("F9"), self)
         self.shortcut_reprint.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut_reprint.activated.connect(self._handle_reprint_last)
+
+        self.shortcut_drawer = QShortcut(QKeySequence("F10"), self)
+        self.shortcut_drawer.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_drawer.activated.connect(self._handle_open_drawer)
 
         self.shortcut_cancel = QShortcut(QKeySequence("Esc"), self)
         self.shortcut_cancel.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -1308,3 +1320,8 @@ class PosView(QWidget):
             return
         self.reprint_requested.emit()
         QTimer.singleShot(0, self.focus_barcode_input)
+
+    def _handle_open_drawer(self) -> None:
+        self.open_drawer_requested.emit()
+        QTimer.singleShot(0, self.focus_barcode_input)
+

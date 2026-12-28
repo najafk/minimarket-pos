@@ -1,7 +1,8 @@
-"""Layanan konfigurasi toko & printer thermal berbasis file JSON lokal (`data/config.json`).
+"""Layanan konfigurasi toko, printer thermal, & laci kasir berbasis `data/config.json`.
 
 Memungkinkan pengguna versi .exe Windows mengubah nama/alamat toko, mode printer
-(Simulasi/USB), Vendor/Product ID, dan preferensi suara QRIS langsung dari GUI.
+(Simulasi / Printer Windows / USB python-escpos), mode gabungan Print + Buka Laci Kasir
+(RJ11), Pin Laci (Pin 2 / Pin 5), dan preferensi suara QRIS langsung dari GUI.
 """
 
 import json
@@ -10,11 +11,19 @@ from typing import Any, Optional, Union
 
 from src import database
 
+VALID_PRINTER_MODES = ("simulate", "windows", "usb")
+VALID_DRAWER_MODES = ("print_only", "print_and_drawer", "drawer_only")
+VALID_DRAWER_TRIGGERS = ("cash_only", "all")
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "simulate",
+    "windows_printer_name": "",
     "paper_width": 58,
     "usb_vendor_id": None,
     "usb_product_id": None,
+    "drawer_mode": "print_only",
+    "cash_drawer_pin": 2,
+    "cash_drawer_trigger": "cash_only",
     "qris_sound_enabled": True,
     "store_info": {
         "nama": "TOKO SAYA",
@@ -87,7 +96,9 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> dict[str, Any
         return merged
 
     mode = str(raw.get("mode", merged["mode"])).lower()
-    merged["mode"] = mode if mode in ("simulate", "usb") else "simulate"
+    merged["mode"] = mode if mode in VALID_PRINTER_MODES else "simulate"
+
+    merged["windows_printer_name"] = str(raw.get("windows_printer_name") or "").strip()
 
     try:
         paper_width = int(raw.get("paper_width", merged["paper_width"]))
@@ -100,6 +111,22 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> dict[str, Any
             merged[key] = parse_usb_id(raw.get(key))
         except ValueError:
             merged[key] = None
+
+    drawer_mode = str(raw.get("drawer_mode", merged["drawer_mode"])).lower()
+    merged["drawer_mode"] = (
+        drawer_mode if drawer_mode in VALID_DRAWER_MODES else "print_only"
+    )
+
+    try:
+        pin = int(raw.get("cash_drawer_pin", merged["cash_drawer_pin"]))
+    except (TypeError, ValueError):
+        pin = 2
+    merged["cash_drawer_pin"] = pin if pin in (2, 5) else 2
+
+    trigger = str(raw.get("cash_drawer_trigger", merged["cash_drawer_trigger"])).lower()
+    merged["cash_drawer_trigger"] = (
+        trigger if trigger in VALID_DRAWER_TRIGGERS else "cash_only"
+    )
 
     merged["qris_sound_enabled"] = bool(raw.get("qris_sound_enabled", True))
 
@@ -121,21 +148,39 @@ def save_config(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     mode = str(config.get("mode", "simulate")).lower()
-    if mode not in ("simulate", "usb"):
-        raise ValueError("Mode printer harus 'simulate' atau 'usb'.")
+    if mode not in VALID_PRINTER_MODES:
+        raise ValueError("Mode printer harus 'simulate', 'windows', atau 'usb'.")
 
     paper_width = int(config.get("paper_width", 58))
     if paper_width not in (58, 80):
         raise ValueError("Lebar kertas printer harus 58 atau 80.")
+
+    drawer_mode = str(config.get("drawer_mode", "print_only")).lower()
+    if drawer_mode not in VALID_DRAWER_MODES:
+        raise ValueError(
+            "drawer_mode harus 'print_only', 'print_and_drawer', atau 'drawer_only'."
+        )
+
+    cash_drawer_pin = int(config.get("cash_drawer_pin", 2))
+    if cash_drawer_pin not in (2, 5):
+        raise ValueError("Pin laci kasir RJ11 harus 2 atau 5.")
+
+    cash_drawer_trigger = str(config.get("cash_drawer_trigger", "cash_only")).lower()
+    if cash_drawer_trigger not in VALID_DRAWER_TRIGGERS:
+        raise ValueError("cash_drawer_trigger harus 'cash_only' atau 'all'.")
 
     raw_store = config.get("store_info") or {}
     store_nama = str(raw_store.get("nama") or "TOKO SAYA").strip() or "TOKO SAYA"
 
     payload: dict[str, Any] = {
         "mode": mode,
+        "windows_printer_name": str(config.get("windows_printer_name") or "").strip(),
         "paper_width": paper_width,
         "usb_vendor_id": parse_usb_id(config.get("usb_vendor_id")),
         "usb_product_id": parse_usb_id(config.get("usb_product_id")),
+        "drawer_mode": drawer_mode,
+        "cash_drawer_pin": cash_drawer_pin,
+        "cash_drawer_trigger": cash_drawer_trigger,
         "qris_sound_enabled": bool(config.get("qris_sound_enabled", True)),
         "store_info": {
             "nama": store_nama,

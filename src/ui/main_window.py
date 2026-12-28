@@ -318,10 +318,17 @@ class MainWindow(QMainWindow):
 
         role_text = "Admin / Pemilik" if self.is_admin else "Kasir"
         mode_text = str(self.printer_config.get("mode", "simulate")).upper()
+        drawer_mode = str(self.printer_config.get("drawer_mode", "print_only"))
+        drawer_label_map = {
+            "print_only": "Cetak Struk",
+            "print_and_drawer": f"Print + Laci Pin {self.printer_config.get('cash_drawer_pin', 2)}",
+            "drawer_only": f"Laci Saja Pin {self.printer_config.get('cash_drawer_pin', 2)}",
+        }
+        hw_label = drawer_label_map.get(drawer_mode, "Cetak Struk")
         self.status_bar.showMessage(
             f"Operator: {self.current_user['nama']} ({role_text})  |  "
-            f"Printer: {mode_text} ({self.printer_config.get('paper_width', 58)}mm)  |  "
-            "F1: Cari  •  F2: Qty  •  F8: Simpan & Cetak  •  F9: Cetak Ulang  •  Esc: Batal"
+            f"Perangkat: {mode_text} ({self.printer_config.get('paper_width', 58)}mm • {hw_label})  |  "
+            "F1: Cari  •  F2: Qty  •  F8: Simpan  •  F9: Cetak Ulang  •  F10: Buka Laci"
         )
 
     def _register_page(
@@ -352,6 +359,7 @@ class MainWindow(QMainWindow):
         self.pos_view.navigate_requested.connect(self.switch_page)
         self.pos_view.transaction_completed.connect(self._on_transaction_completed)
         self.pos_view.reprint_requested.connect(self._on_reprint_last_receipt)
+        self.pos_view.open_drawer_requested.connect(self._on_open_cash_drawer)
         self.debt_view.debt_changed.connect(self._on_debt_changed)
 
         if self.stock_view is not None:
@@ -383,24 +391,20 @@ class MainWindow(QMainWindow):
             )
             self.status_bar.showMessage(sound_res["announcement"], 7000)
 
-        print_result = printer_service.print_receipt(
+        hw_result = printer_service.execute_checkout_hardware(
             transaction_data=transaction,
             items=transaction.get("items", []),
-            store_info=self.printer_config.get("store_info"),
-            mode=str(self.printer_config.get("mode", "simulate")),
-            paper_width=int(self.printer_config.get("paper_width", 58)),
-            usb_vendor_id=self.printer_config.get("usb_vendor_id"),
-            usb_product_id=self.printer_config.get("usb_product_id"),
+            config=self.printer_config,
         )
-        if print_result["success"]:
-            self.status_bar.showMessage(print_result["message"], 6000)
+        if hw_result["success"]:
+            self.status_bar.showMessage(hw_result["message"], 6000)
         else:
             QMessageBox.warning(
                 self,
-                "Peringatan Cetak Struk",
+                "Peringatan Printer / Laci Kasir",
                 (
                     f"Transaksi {transaction.get('nomor_struk', '')} tersimpan, "
-                    f"namun cetak struk gagal:\n{print_result['message']}"
+                    f"namun perangkat printer/laci gagal:\n{hw_result['message']}"
                 ),
             )
 
@@ -412,12 +416,26 @@ class MainWindow(QMainWindow):
         if self.reports_view is not None:
             self.reports_view.refresh_data()
 
+    def _on_open_cash_drawer(self) -> None:
+        result = printer_service.open_cash_drawer(
+            mode=str(self.printer_config.get("mode", "simulate")),
+            cash_drawer_pin=int(self.printer_config.get("cash_drawer_pin", 2)),
+            windows_printer_name=self.printer_config.get("windows_printer_name") or None,
+            usb_vendor_id=self.printer_config.get("usb_vendor_id"),
+            usb_product_id=self.printer_config.get("usb_product_id"),
+        )
+        if result["success"]:
+            self.status_bar.showMessage(result["message"], 5000)
+        else:
+            QMessageBox.warning(self, "Gagal Membuka Laci Kasir", result["message"])
+
     def _on_reprint_last_receipt(self) -> None:
         result = printer_service.reprint_last_receipt(
             mode=str(self.printer_config.get("mode", "simulate")),
             paper_width=int(self.printer_config.get("paper_width", 58)),
             usb_vendor_id=self.printer_config.get("usb_vendor_id"),
             usb_product_id=self.printer_config.get("usb_product_id"),
+            windows_printer_name=self.printer_config.get("windows_printer_name") or None,
         )
         if result["success"]:
             self.status_bar.showMessage(f"Cetak ulang: {result['message']}", 5000)
@@ -434,6 +452,8 @@ class MainWindow(QMainWindow):
             paper_width=int(self.printer_config.get("paper_width", 58)),
             usb_vendor_id=self.printer_config.get("usb_vendor_id"),
             usb_product_id=self.printer_config.get("usb_product_id"),
+            windows_printer_name=self.printer_config.get("windows_printer_name") or None,
+            open_drawer=False,
         )
         if result["success"]:
             self.status_bar.showMessage(f"Cetak ulang: {result['message']}", 5000)

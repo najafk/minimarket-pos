@@ -198,6 +198,65 @@ def run_tests() -> None:
         assert user_repo.authenticate_user("kasir1", "baru456") is None
         print("[PASS] 7. Pengaturan akun (buat kasir, ganti password, hapus akun aman) lulus")
 
+        # 8. Pengaturan Printer Thermal + Laci Kasir (Print + Buka Laci RJ11)
+        win.switch_page("settings")
+        assert win.settings_view is not None
+        win.settings_view.tabs.setCurrentIndex(1)
+        idx_combo = win.settings_view.drawer_mode_combo.findData("print_and_drawer")
+        assert idx_combo >= 0
+        win.settings_view.drawer_mode_combo.setCurrentIndex(idx_combo)
+        win.settings_view._handle_save_config()
+
+        saved_cfg = config_service.load_config()
+        assert saved_cfg["drawer_mode"] == "print_and_drawer"
+        assert saved_cfg["cash_drawer_pin"] == 2
+        assert printer_service.build_cash_drawer_pulse(2) == b"\x1bp\x00\x19\xfa"
+        assert printer_service.build_cash_drawer_pulse(5) == b"\x1bp\x01\x19\xfa"
+
+        # Transaksi tunai di mode print_and_drawer harus cetak struk + buka laci sekaligus
+        hw_cash = printer_service.execute_checkout_hardware(
+            transaction_data={
+                "nomor_struk": "TRX-DRAWER-01",
+                "created_at": "2026-12-28 08:00:00",
+                "kasir_nama": "Budi",
+                "subtotal": 10000.0,
+                "diskon": 0.0,
+                "total_harga": 10000.0,
+                "bayar": 10000.0,
+                "kembalian": 0.0,
+                "sisa_utang": 0.0,
+                "metode_bayar": "tunai",
+            },
+            items=[{"nama": "Item Tes", "qty": 1, "satuan": "pcs", "harga_jual_saat_itu": 10000.0, "subtotal": 10000.0}],
+            config=saved_cfg,
+        )
+        assert hw_cash["success"] is True and hw_cash["drawer_opened"] is True
+        assert "Buka Laci Kasir" in Path(hw_cash["file_path"]).read_text(encoding="utf-8")
+
+        # Transaksi QRIS dengan pemicu cash_only mencetak struk tanpa membuka laci
+        hw_qris = printer_service.execute_checkout_hardware(
+            transaction_data={
+                "nomor_struk": "TRX-DRAWER-02",
+                "created_at": "2026-12-28 08:01:00",
+                "kasir_nama": "Budi",
+                "subtotal": 10000.0,
+                "diskon": 0.0,
+                "total_harga": 10000.0,
+                "bayar": 10000.0,
+                "kembalian": 0.0,
+                "sisa_utang": 0.0,
+                "metode_bayar": "qris",
+            },
+            items=[{"nama": "Item Tes", "qty": 1, "satuan": "pcs", "harga_jual_saat_itu": 10000.0, "subtotal": 10000.0}],
+            config=saved_cfg,
+        )
+        assert hw_qris["success"] is True and hw_qris["drawer_opened"] is False
+
+        # Uji buka laci manual ([F10] Buka Laci)
+        win._on_open_cash_drawer()
+        assert (TEST_DIR / "receipts" / "cash_drawer_log.txt").exists()
+        print("[PASS] 8. Pengaturan Print + Buka Laci Kasir (RJ11 Pin 2/5) & [F10] Buka Laci lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -207,7 +266,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 7 PENGUJIAN FRESH INSTALL KOSONG & UI END-TO-END LULUS 100%!")
+    print("\nSEMUA 8 PENGUJIAN FRESH INSTALL KOSONG, UI, & LACI KASIR LULUS 100%!")
 
 
 if __name__ == "__main__":

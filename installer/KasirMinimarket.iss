@@ -2,7 +2,7 @@
 ; Orang awam cukup klik ganda Setup.exe -> Next -> Install -> Finish (TANPA perlu Python!)
 
 #define MyAppName "Kasir Minimarket"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Minimarket POS"
 #define MyAppExeName "KasirMinimarket.exe"
 
