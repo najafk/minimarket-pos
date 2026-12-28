@@ -4,7 +4,7 @@ Aplikasi kasir (Point of Sale) dan manajemen inventaris **100% offline** untuk o
 
 ## Fitur Utama (MVP v1.0)
 - **Autentikasi & Hak Akses:** Login dengan hashing password `PBKDF2-HMAC-SHA256` (100.000 iterasi), pemisahan menu **Admin** vs **Kasir**.
-- **Master Produk, Harga Grosir & Import Excel/CSV:** CRUD barang, kategori, barcode/SKU, HPP, harga jual normal, stok minimum alert, barang curah desimal (`is_curah`), tier harga grosir otomatis (`product_tiers`), serta **Import Excel (`.xlsx`) / CSV** dari aplikasi kasir lain + **Unduh Template `.xlsx`**.
+- **Master Produk, Harga Grosir & Import Excel/CSV/PDF:** CRUD barang, kategori, barcode/SKU, HPP, harga jual normal, stok minimum alert, barang curah desimal (`is_curah`), tier harga grosir otomatis (`product_tiers`), serta **Import Excel (`.xlsx`), CSV (`.csv`), dan PDF (`.pdf`)** dari aplikasi kasir lain + **Unduh Template `.xlsx`** & **Simpan Pratinjau ke `.xlsx`**.
 - **Layar Kasir (POS) Bergaya SID Retail PRO v5:** Ribbon Toolbar ikon, display total belanja jumbo, auto-focus barcode scanner USB (HID mode), barang curah desimal (hingga 3 digit), shortcut `F1` (cari), `F2` (ubah qty), `F8` (simpan & bayar), `F9` (cetak ulang), `Esc` (batal), diskon struk, pembayaran langsung **Tunai / QRIS / Bon**, dan **Notifikasi Suara QRIS Masuk** (nada bel + suara Bahasa Indonesia 100% offline).
 - **Printer Thermal 58mm / 80mm:** Mode simulasi (output ke `data/receipts/{nomor_struk}.txt`) dan mode USB langsung via `python-escpos`.
 - **Inventaris & Mutasi Stok:** Restok barang masuk (otomatis update stok & HPP), stok opname, catat barang rusak, alert stok menipis, dan riwayat `stock_movements`.

@@ -22,8 +22,13 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
         "barcode",
         "kode",
         "kode barang",
+        "kode brg",
+        "kd barang",
+        "kd brg",
         "kode item",
         "kode produk",
+        "no barcode",
+        "id barang",
         "sku",
         "plu",
         "kode barcode",
@@ -31,11 +36,15 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "nama": (
         "nama",
         "nama barang",
+        "nama brg",
+        "nm barang",
+        "nm brg",
         "nama produk",
         "nama item",
         "barang",
         "produk",
         "item",
+        "uraian",
         "deskripsi",
     ),
     "kategori": (
@@ -49,6 +58,7 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "satuan": (
         "satuan",
+        "sat",
         "unit",
         "uom",
         "satuan jual",
@@ -63,18 +73,27 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "harga_beli": (
         "harga beli",
+        "hrg beli",
+        "h beli",
         "hpp",
         "harga pokok",
         "modal",
         "beli",
         "cost",
         "harga modal",
+        "hrg modal",
     ),
     "harga_jual": (
         "harga jual",
+        "hrg jual",
+        "h jual",
         "harga",
         "jual",
         "harga eceran",
+        "hrg eceran",
+        "harga ecer",
+        "eceran",
+        "harga retail",
         "harga normal",
         "price",
         "harga satuan",
@@ -83,9 +102,14 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
         "stok",
         "stock",
         "qty",
+        "qty stok",
         "jumlah",
+        "jml",
+        "jml stok",
         "saldo",
+        "sisa",
         "sisa stok",
+        "stok akhir",
         "stok awal",
     ),
     "stok_minimum": (
@@ -104,6 +128,10 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_SUMMARY_ROW_LABELS = frozenset(
+    {"total", "grand total", "subtotal", "jumlah total", "total keseluruhan"}
+)
+
 
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -111,9 +139,16 @@ def _now_str() -> str:
 
 def _normalize_header(raw: Any) -> str:
     text = str(raw or "").strip().lower()
-    text = re.sub(r"[_\-/]+", " ", text)
+    text = re.sub(r"[_\-/\.]+", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text
+
+
+def _clean_pdf_cell(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _parse_number(
@@ -121,7 +156,7 @@ def _parse_number(
     default: float = 0.0,
     is_currency: bool = False,
 ) -> float:
-    """Mengubah nilai angka Excel/CSV (termasuk 'Rp 15.000', '12,5', '0.250') menjadi float."""
+    """Mengubah nilai angka Excel/CSV/PDF (termasuk 'Rp 15.000', '12,5', '0.250') menjadi float."""
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -214,7 +249,7 @@ def _parse_grosir_string(raw: Any) -> list[tuple[float, float]]:
 
 
 def _map_headers(raw_headers: list[Any]) -> tuple[dict[str, int], list[tuple[int, int]]]:
-    """Memetakan indeks header Excel/CSV ke field produk & pasangan kolom grosir."""
+    """Memetakan indeks header Excel/CSV/PDF ke field produk & pasangan kolom grosir."""
     normalized = [_normalize_header(h) for h in raw_headers]
     col_map: dict[str, int] = {}
 
@@ -236,6 +271,108 @@ def _map_headers(raw_headers: list[Any]) -> tuple[dict[str, int], list[tuple[int
             tier_pairs.append((min_idx, price_idx))
 
     return col_map, tier_pairs
+
+
+def _find_header_row(raw_rows: list[list[Any]], scan_limit: int = 25) -> Optional[tuple[int, dict[str, int], list[tuple[int, int]]]]:
+    """Mencari baris header pertama yang memiliki kolom nama produk yang dikenali."""
+    non_empty_seen = 0
+    for idx, candidate in enumerate(raw_rows):
+        if not any(str(c or "").strip() for c in candidate):
+            continue
+        non_empty_seen += 1
+        c_map, t_pairs = _map_headers(candidate)
+        if "nama" in c_map:
+            return idx, c_map, t_pairs
+        if non_empty_seen >= scan_limit:
+            break
+    return None
+
+
+def _extract_pdf_rows(file_path: Path) -> list[list[Any]]:
+    """Mengekstrak tabel barang dari file PDF (mendukung tabel bergaris & tanpa garis)."""
+    try:
+        import pdfplumber  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Library 'pdfplumber' belum terpasang. Jalankan 'pip install pdfplumber'."
+        ) from exc
+
+    bordered_rows: list[list[str]] = []
+    text_table_rows: list[list[str]] = []
+    spaced_text_rows: list[list[str]] = []
+    any_text_found = False
+
+    with pdfplumber.open(str(file_path)) as pdf:
+        if not pdf.pages:
+            raise ValueError("File PDF tidak memiliki halaman.")
+
+        for page in pdf.pages:
+            raw_text = (page.extract_text() or "").strip()
+            if raw_text:
+                any_text_found = True
+
+            # Strategi 1: Tabel bergaris (standar ekspor Excel / SID Retail / iPOS)
+            for table in page.extract_tables() or []:
+                for row in table:
+                    if not row:
+                        continue
+                    cleaned = [_clean_pdf_cell(c) for c in row]
+                    if any(cleaned):
+                        bordered_rows.append(cleaned)
+
+            # Strategi 2: Tabel berbasis posisi teks (untuk PDF laporan tanpa garis vertikal)
+            for table in (
+                page.extract_tables(
+                    table_settings={
+                        "vertical_strategy": "text",
+                        "horizontal_strategy": "text",
+                    }
+                )
+                or []
+            ):
+                for row in table:
+                    if not row:
+                        continue
+                    cleaned = [_clean_pdf_cell(c) for c in row]
+                    if any(cleaned):
+                        text_table_rows.append(cleaned)
+
+            # Strategi 3: Layout teks dipisahkan 2+ spasi berturut-turut
+            layout_text = page.extract_text(layout=True) or ""
+            for line in layout_text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                cols = [c.strip() for c in re.split(r"\s{2,}", stripped) if c.strip()]
+                if len(cols) >= 2:
+                    spaced_text_rows.append(cols)
+
+    if not any_text_found and not bordered_rows:
+        raise ValueError(
+            "File PDF ini tidak mengandung teks (kemungkinan berupa foto atau hasil scan kertas). "
+            "Gunakan PDF hasil ekspor langsung dari aplikasi kasir sebelumnya, atau konversi ke Excel (.xlsx) terlebih dahulu."
+        )
+
+    # Pilih strategi terbaik yang berhasil menemukan header 'nama' + kolom terbanyak
+    best_rows: Optional[list[list[str]]] = None
+    best_score = (-1, -1)
+    for candidate_rows in (bordered_rows, spaced_text_rows, text_table_rows):
+        if not candidate_rows:
+            continue
+        found = _find_header_row(candidate_rows, scan_limit=30)
+        if found is None:
+            continue
+        hdr_idx, c_map, _ = found
+        data_count = max(0, len(candidate_rows) - hdr_idx - 1)
+        score = (len(c_map), data_count)
+        if score > best_score:
+            best_score = score
+            best_rows = candidate_rows
+
+    if best_rows is not None:
+        return best_rows
+
+    return bordered_rows or spaced_text_rows or text_table_rows
 
 
 def _read_text_with_fallback(file_path: Path) -> str:
@@ -284,13 +421,16 @@ def _read_raw_rows(file_path: Path) -> list[list[Any]]:
         reader = csv.reader(lines, delimiter=delimiter)
         return [list(row) for row in reader]
 
+    if suffix == ".pdf":
+        return _extract_pdf_rows(file_path)
+
     raise ValueError(
-        f"Format file '{suffix}' belum didukung. Gunakan file Excel (.xlsx) atau CSV (.csv)."
+        f"Format file '{suffix}' belum didukung. Gunakan file Excel (.xlsx), CSV (.csv), atau PDF (.pdf)."
     )
 
 
 def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
-    """Membaca & memvalidasi baris produk dari file ``.xlsx`` atau ``.csv``.
+    """Membaca & memvalidasi baris produk dari file ``.xlsx``, ``.csv``, atau ``.pdf``.
 
     Returns:
         Dict berisi ``rows`` (daftar produk tervalidasi siap simpan),
@@ -302,35 +442,18 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
 
     raw_rows = _read_raw_rows(path)
     if not raw_rows:
-        raise ValueError("File Excel/CSV kosong.")
+        raise ValueError("File kosong atau tidak berisi data tabel.")
 
-    # Pindai hingga 15 baris pertama untuk menemukan baris header (aman meski ada judul laporan di baris 1)
-    header_row_idx: Optional[int] = None
-    col_map: dict[str, int] = {}
-    tier_pairs: list[tuple[int, int]] = []
-    non_empty_seen = 0
-
-    for idx, candidate in enumerate(raw_rows):
-        if not any(str(c or "").strip() for c in candidate):
-            continue
-        non_empty_seen += 1
-        c_map, t_pairs = _map_headers(candidate)
-        if "nama" in c_map:
-            header_row_idx = idx
-            col_map = c_map
-            tier_pairs = t_pairs
-            break
-        if non_empty_seen >= 15:
-            break
-
-    if non_empty_seen == 0:
-        raise ValueError("Header kolom tidak ditemukan di dalam file.")
-
-    if header_row_idx is None or "nama" not in col_map:
+    found = _find_header_row(raw_rows, scan_limit=30)
+    if found is None:
+        if not any(any(str(c or "").strip() for c in r) for r in raw_rows):
+            raise ValueError("Header kolom tidak ditemukan di dalam file.")
         raise ValueError(
             "Kolom nama produk tidak ditemukan. Pastikan ada header seperti "
             "'nama', 'nama_barang', atau 'nama_produk'."
         )
+
+    header_row_idx, col_map, tier_pairs = found
 
     parsed_rows: list[dict] = []
     errors: list[dict] = []
@@ -341,8 +464,20 @@ def parse_excel_or_csv(file_path: Union[str, Path]) -> dict:
             return None
         return row[idx]
 
+    nama_header_aliases = set(_COLUMN_ALIASES["nama"])
+
     for offset, row in enumerate(raw_rows[header_row_idx + 1 :], start=header_row_idx + 2):
         if not any(str(c or "").strip() for c in row):
+            continue
+
+        raw_nama_check = _normalize_header(_cell(row, "nama"))
+        # Lewati header tabel berulang di halaman 2, 3, dst. pada file PDF multi-halaman
+        if raw_nama_check in nama_header_aliases:
+            row_map, _ = _map_headers(row)
+            if len(row_map) >= 2:
+                continue
+        # Lewati baris ringkasan/footer laporan (mis. "Total", "Halaman 1 dari 3")
+        if raw_nama_check in _SUMMARY_ROW_LABELS or raw_nama_check.startswith(("halaman ", "page ")):
             continue
 
         try:
@@ -656,3 +791,72 @@ def create_import_template(output_path: Union[str, Path]) -> Path:
 
     wb.save(dest)
     return dest
+
+
+def export_parsed_rows_to_excel(
+    parsed_rows: list[dict],
+    output_path: Union[str, Path],
+) -> Path:
+    """Menyimpan hasil pembacaan tabel (mis. dari file PDF) ke file Excel (.xlsx) agar mudah diedit."""
+    try:
+        import openpyxl  # type: ignore[import-not-found]
+        from openpyxl.styles import Alignment, Font, PatternFill  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Library 'openpyxl' belum terpasang. Jalankan 'pip install openpyxl'."
+        ) from exc
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Hasil_Baca_Data"
+
+    headers = [
+        "barcode",
+        "nama_barang",
+        "kategori",
+        "satuan",
+        "is_curah",
+        "harga_beli",
+        "harga_jual",
+        "stok",
+        "stok_minimum",
+        "grosir",
+    ]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center")
+
+    for item in parsed_rows:
+        tiers_str = ";".join(f"{mq:g}:{hp:g}" for mq, hp in (item.get("tiers") or []))
+        ws.append(
+            [
+                item.get("barcode") or "",
+                item.get("nama") or "",
+                item.get("kategori") or "",
+                item.get("satuan") or "pcs",
+                int(item.get("is_curah", 0)),
+                float(item.get("harga_beli", 0.0)),
+                float(item.get("harga_jual", 0.0)),
+                float(item.get("stok", 0.0)),
+                float(item.get("stok_minimum", 5.0)),
+                tiers_str,
+            ]
+        )
+
+    widths = [18, 30, 20, 10, 10, 14, 14, 10, 14, 22]
+    for idx, width in enumerate(widths, start=1):
+        col_letter = openpyxl.utils.get_column_letter(idx)
+        ws.column_dimensions[col_letter].width = width
+
+    wb.save(dest)
+    return dest
+

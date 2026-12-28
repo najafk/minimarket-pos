@@ -39,7 +39,7 @@ jobs:
 
       - name: Build KasirMinimarket.exe (PyInstaller)
         run: |
-          pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-all openpyxl --collect-all escpos --collect-all usb src/main.py
+          pyinstaller --noconfirm --onedir --windowed --name "KasirMinimarket" --add-data "src;src" --collect-all openpyxl --collect-all pdfplumber --collect-all pdfminer --collect-all escpos --collect-all usb src/main.py
           Copy-Item README.md dist\KasirMinimarket\README.md -Force
 
       - name: Package Portable ZIP

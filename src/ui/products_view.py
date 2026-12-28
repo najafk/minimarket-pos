@@ -436,15 +436,16 @@ class ProductDialog(QDialog):
 
 
 class ImportExcelDialog(QDialog):
-    """Dialog Import Data Barang dari Excel (.xlsx) / CSV dengan pratinjau langsung."""
+    """Dialog Import Data Barang dari Excel (.xlsx), CSV (.csv), atau PDF (.pdf) dengan pratinjau."""
 
     def __init__(self, current_user: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.current_user = current_user
         self._selected_file: Optional[Path] = None
+        self._parsed_rows: list[dict] = []
         self.import_summary: Optional[dict] = None
 
-        self.setWindowTitle("Import Data Barang dari Excel (.xlsx) / CSV")
+        self.setWindowTitle("Import Data Barang dari Excel (.xlsx) / CSV / PDF")
         self.setMinimumSize(820, 520)
         self._build_ui()
 
@@ -454,9 +455,10 @@ class ImportExcelDialog(QDialog):
         layout.setSpacing(10)
 
         hint = QLabel(
-            "Pilih file Excel (.xlsx) atau CSV hasil ekspor dari aplikasi toko lain "
-            "(SID Retail, iPOS, Kasir Pintar, atau Excel manual). Nama kolom umum "
-            "seperti barcode/kode, nama_barang, hpp, harga_jual, stok, dan grosir otomatis dikenali."
+            "Pilih file Excel (.xlsx), CSV (.csv), atau PDF (.pdf) hasil ekspor tabel barang dari "
+            "aplikasi kasir lain (SID Retail, iPOS, Kasir Pintar, dll.). Nama kolom umum seperti "
+            "kode/barcode, nama_barang, hpp, harga_jual, stok, dan grosir otomatis dikenali. "
+            "Khusus PDF: mendukung tabel teks ekspor aplikasi (bukan hasil foto/scan kertas)."
         )
         hint.setObjectName("MutedLabel")
         hint.setWordWrap(True)
@@ -465,9 +467,9 @@ class ImportExcelDialog(QDialog):
         file_row = QHBoxLayout()
         self.file_input = QLineEdit()
         self.file_input.setReadOnly(True)
-        self.file_input.setPlaceholderText("Belum ada file dipilih...")
+        self.file_input.setPlaceholderText("Belum ada file dipilih (.xlsx / .csv / .pdf)...")
 
-        self.browse_btn = QPushButton("Pilih File Excel / CSV...")
+        self.browse_btn = QPushButton("Pilih File Excel / CSV / PDF...")
         self.browse_btn.setObjectName("PrimaryButton")
         self.browse_btn.clicked.connect(self._browse_file)
 
@@ -488,7 +490,7 @@ class ImportExcelDialog(QDialog):
         opt_row.addStretch(1)
         layout.addLayout(opt_row)
 
-        self.status_label = QLabel("Pilih file untuk melihat pratinjau isi data.")
+        self.status_label = QLabel("Pilih file Excel, CSV, atau PDF untuk melihat pratinjau isi data.")
         self.status_label.setObjectName("MutedLabel")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
@@ -521,7 +523,12 @@ class ImportExcelDialog(QDialog):
         layout.addWidget(self.preview_table, 1)
 
         btn_row = QHBoxLayout()
+        self.export_xlsx_btn = QPushButton("Simpan Pratinjau ke .xlsx")
+        self.export_xlsx_btn.setEnabled(False)
+        self.export_xlsx_btn.clicked.connect(self._export_preview_to_excel)
+        btn_row.addWidget(self.export_xlsx_btn)
         btn_row.addStretch(1)
+
         self.cancel_btn = QPushButton("Batal")
         self.cancel_btn.clicked.connect(self.reject)
 
@@ -537,9 +544,9 @@ class ImportExcelDialog(QDialog):
     def _browse_file(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Pilih File Excel / CSV Produk",
+            "Pilih File Excel / CSV / PDF Produk",
             str(Path.home()),
-            "Excel & CSV (*.xlsx *.csv);;Excel (*.xlsx);;CSV (*.csv);;All Files (*)",
+            "Excel, CSV & PDF (*.xlsx *.csv *.pdf);;PDF (*.pdf);;Excel (*.xlsx);;CSV (*.csv);;All Files (*)",
         )
         if not file_path:
             return
@@ -548,17 +555,20 @@ class ImportExcelDialog(QDialog):
     def load_file_preview(self, file_path: str | Path) -> None:
         path = Path(file_path)
         self._selected_file = path
+        self._parsed_rows = []
         self.file_input.setText(str(path))
         try:
             parsed = excel_import_service.parse_excel_or_csv(path)
         except Exception as exc:
             self.preview_table.setRowCount(0)
             self.import_btn.setEnabled(False)
+            self.export_xlsx_btn.setEnabled(False)
             self.status_label.setText(f"Gagal membaca file: {exc}")
             QMessageBox.warning(self, "Gagal Membaca File", str(exc))
             return
 
         rows = parsed["rows"]
+        self._parsed_rows = rows
         errors = parsed["errors"]
         cols = ", ".join(parsed["detected_columns"])
         self.status_label.setText(
@@ -603,7 +613,38 @@ class ImportExcelDialog(QDialog):
                 self.preview_table.setItem(idx, col_idx, cell)
             self.preview_table.setRowHeight(idx, 30)
 
-        self.import_btn.setEnabled(len(rows) > 0)
+        has_rows = len(rows) > 0
+        self.import_btn.setEnabled(has_rows)
+        self.export_xlsx_btn.setEnabled(has_rows)
+
+    def _export_preview_to_excel(self) -> None:
+        if not self._parsed_rows:
+            return
+        stem = self._selected_file.stem if self._selected_file else "hasil_import"
+        default_path = str(Path.home() / f"{stem}_konversi.xlsx")
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Simpan Hasil Pembacaan ke Excel (.xlsx)",
+            default_path,
+            "Excel Workbook (*.xlsx)",
+        )
+        if not dest:
+            return
+        try:
+            saved = excel_import_service.export_parsed_rows_to_excel(
+                self._parsed_rows, dest
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal Menyimpan Excel", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Berhasil Disimpan ke Excel",
+            (
+                f"{len(self._parsed_rows)} baris produk berhasil disimpan ke:\n{saved}\n\n"
+                "Anda dapat membuka file tersebut di Excel untuk merapikan data sebelum diimpor."
+            ),
+        )
 
     def _save_template(self) -> None:
         default_path = str(Path.home() / "template_import_produk.xlsx")
@@ -699,7 +740,7 @@ class ProductsView(QWidget):
         title = QLabel("Master Produk & Harga Grosir")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Kelola data barang, harga beli (HPP), harga jual, harga grosir bertingkat, barang curah, & import Excel."
+            "Kelola data barang, harga beli (HPP), harga jual, harga grosir bertingkat, barang curah, & import Excel/CSV/PDF."
             if self.is_admin
             else "Daftar produk, barcode, stok tersedia, dan harga jual/grosir (mode lihat kasir)."
         )
@@ -719,7 +760,7 @@ class ProductsView(QWidget):
         self.delete_btn.setObjectName("DangerButton")
         self.delete_btn.clicked.connect(self._handle_delete_product)
 
-        self.import_excel_btn = QPushButton("Import Excel / CSV")
+        self.import_excel_btn = QPushButton("Import Excel / CSV / PDF")
         self.import_excel_btn.setObjectName("SuccessButton")
         self.import_excel_btn.clicked.connect(self._open_import_dialog)
 

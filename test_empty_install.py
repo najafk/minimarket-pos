@@ -257,6 +257,79 @@ def run_tests() -> None:
         assert (TEST_DIR / "receipts" / "cash_drawer_log.txt").exists()
         print("[PASS] 8. Pengaturan Print + Buka Laci Kasir (RJ11 Pin 2/5) & [F10] Buka Laci lulus")
 
+        # 9. Uji Import Langsung dari File PDF Asli (tabel bergaris) & Konversi PDF -> Excel (.xlsx)
+        from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter, QTextDocument
+
+        pdf_path = TEST_DIR / "daftar_barang_lama.pdf"
+        writer = QPdfWriter(str(pdf_path))
+        writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+        writer.setPageOrientation(QPageLayout.Orientation.Landscape)
+        doc = QTextDocument()
+        doc.setHtml(
+            """
+            <h2>DAFTAR BARANG TOKO SEBELUMNYA</h2>
+            <table border="1" cellspacing="0" cellpadding="5" width="100%">
+                <tr>
+                    <th>Kode Barang</th>
+                    <th>Nama Barang</th>
+                    <th>Kategori</th>
+                    <th>Satuan</th>
+                    <th>Curah</th>
+                    <th>Hrg Beli</th>
+                    <th>Hrg Jual</th>
+                    <th>Stok</th>
+                </tr>
+                <tr>
+                    <td>PDF-8991</td>
+                    <td>Kopi Hitam Sachet</td>
+                    <td>Minuman</td>
+                    <td>pcs</td>
+                    <td>0</td>
+                    <td>Rp 1.500</td>
+                    <td>Rp 2.000</td>
+                    <td>40</td>
+                </tr>
+                <tr>
+                    <td>PDF-CURAH1</td>
+                    <td>Gula Pasir Curah PDF</td>
+                    <td>Sembako</td>
+                    <td>kg</td>
+                    <td>Ya</td>
+                    <td>Rp 15.000</td>
+                    <td>Rp 17.500</td>
+                    <td>12.500</td>
+                </tr>
+                <tr>
+                    <td></td>
+                    <td>Total</td>
+                    <td></td><td></td><td></td><td></td><td></td><td>52.5</td>
+                </tr>
+            </table>
+            """
+        )
+        doc.print_(writer)
+
+        pdf_parsed = excel_import_service.parse_excel_or_csv(pdf_path)
+        assert len(pdf_parsed["rows"]) == 2, f"Seharusnya 2 baris produk dari PDF, dapat: {pdf_parsed}"
+        assert not pdf_parsed["errors"], f"Error parsing PDF: {pdf_parsed['errors']}"
+
+        # Simpan pratinjau hasil baca PDF ke .xlsx & pastikan .xlsx bisa dibaca kembali
+        converted_xlsx = TEST_DIR / "hasil_pdf.xlsx"
+        excel_import_service.export_parsed_rows_to_excel(pdf_parsed["rows"], converted_xlsx)
+        assert converted_xlsx.exists()
+
+        pdf_imp = excel_import_service.import_products_from_file(
+            pdf_path,
+            user_id=wizard.created_user["id"],
+            on_duplicate="update",
+        )
+        assert pdf_imp["inserted"] == 2
+        kopi_pdf = product_repo.get_by_barcode("PDF-8991")
+        gula_pdf = product_repo.get_by_barcode("PDF-CURAH1")
+        assert kopi_pdf is not None and kopi_pdf["harga_jual"] == 2000.0 and kopi_pdf["stok"] == 40.0
+        assert gula_pdf is not None and abs(float(gula_pdf["stok"]) - 12.5) < 1e-6 and int(gula_pdf["is_curah"]) == 1
+        print("[PASS] 9. Import langsung dari file PDF (tabel + curah + skip baris Total) & ekspor ke .xlsx lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -266,7 +339,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 8 PENGUJIAN FRESH INSTALL KOSONG, UI, & LACI KASIR LULUS 100%!")
+    print("\nSEMUA 9 PENGUJIAN FRESH INSTALL, UI, LACI KASIR, & IMPORT PDF LULUS 100%!")
 
 
 if __name__ == "__main__":
