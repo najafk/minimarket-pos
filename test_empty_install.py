@@ -46,6 +46,70 @@ def _setup_clean_env() -> None:
     database.init_db(TEST_DB)
 
 
+def _write_sample_table_pdf(dest: Path, title: str, rows: list[list[str]]) -> None:
+    """Menghasilkan file PDF 1.4 valid berisi tabel bergaris + teks Helvetica (lintas OS)."""
+
+    def _esc(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    col_x = [30, 125, 290, 385, 445, 500, 585, 670, 745]
+    top_y = 500
+    row_h = 26
+    bottom_y = top_y - row_h * len(rows)
+
+    cmds: list[str] = [
+        f"BT /F1 13 Tf 30 535 Td ({_esc(title)}) Tj ET",
+        "0.5 w",
+    ]
+    # Garis horizontal & vertikal tabel
+    for r in range(len(rows) + 1):
+        y = top_y - r * row_h
+        cmds.append(f"{col_x[0]} {y} m {col_x[-1]} {y} l S")
+    for x in col_x:
+        cmds.append(f"{x} {top_y} m {x} {bottom_y} l S")
+    # Teks isi sel
+    for r_idx, row in enumerate(rows):
+        y_text = top_y - r_idx * row_h - 17
+        for c_idx, val in enumerate(row):
+            if val:
+                cmds.append(
+                    f"BT /F1 9 Tf {col_x[c_idx] + 4} {y_text} Td ({_esc(val)}) Tj ET"
+                )
+
+    stream = "\n".join(cmds).encode("latin-1")
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+            + stream
+            + b"\nendstream endobj\n"
+        ),
+    ]
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (
+            f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    dest.write_bytes(bytes(buf))
+
+
 def run_tests() -> None:
     _setup_clean_env()
 
@@ -257,57 +321,18 @@ def run_tests() -> None:
         assert (TEST_DIR / "receipts" / "cash_drawer_log.txt").exists()
         print("[PASS] 8. Pengaturan Print + Buka Laci Kasir (RJ11 Pin 2/5) & [F10] Buka Laci lulus")
 
-        # 9. Uji Import Langsung dari File PDF Asli (tabel bergaris) & Konversi PDF -> Excel (.xlsx)
-        from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter, QTextDocument
-
+        # 9. Uji Import Langsung dari File PDF Asli (PDF 1.4 murni lintas-OS) & Konversi PDF -> Excel (.xlsx)
         pdf_path = TEST_DIR / "daftar_barang_lama.pdf"
-        writer = QPdfWriter(str(pdf_path))
-        writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
-        writer.setPageOrientation(QPageLayout.Orientation.Landscape)
-        doc = QTextDocument()
-        doc.setHtml(
-            """
-            <h2>DAFTAR BARANG TOKO SEBELUMNYA</h2>
-            <table border="1" cellspacing="0" cellpadding="5" width="100%">
-                <tr>
-                    <th>Kode Barang</th>
-                    <th>Nama Barang</th>
-                    <th>Kategori</th>
-                    <th>Satuan</th>
-                    <th>Curah</th>
-                    <th>Hrg Beli</th>
-                    <th>Hrg Jual</th>
-                    <th>Stok</th>
-                </tr>
-                <tr>
-                    <td>PDF-8991</td>
-                    <td>Kopi Hitam Sachet</td>
-                    <td>Minuman</td>
-                    <td>pcs</td>
-                    <td>0</td>
-                    <td>Rp 1.500</td>
-                    <td>Rp 2.000</td>
-                    <td>40</td>
-                </tr>
-                <tr>
-                    <td>PDF-CURAH1</td>
-                    <td>Gula Pasir Curah PDF</td>
-                    <td>Sembako</td>
-                    <td>kg</td>
-                    <td>Ya</td>
-                    <td>Rp 15.000</td>
-                    <td>Rp 17.500</td>
-                    <td>12.500</td>
-                </tr>
-                <tr>
-                    <td></td>
-                    <td>Total</td>
-                    <td></td><td></td><td></td><td></td><td></td><td>52.5</td>
-                </tr>
-            </table>
-            """
+        _write_sample_table_pdf(
+            pdf_path,
+            title="DAFTAR BARANG TOKO SEBELUMNYA",
+            rows=[
+                ["Kode Barang", "Nama Barang", "Kategori", "Satuan", "Curah", "Hrg Beli", "Hrg Jual", "Stok"],
+                ["PDF-8991", "Kopi Hitam Sachet", "Minuman", "pcs", "0", "Rp 1.500", "Rp 2.000", "40"],
+                ["PDF-CURAH1", "Gula Pasir Curah PDF", "Sembako", "kg", "Ya", "Rp 15.000", "Rp 17.500", "12.500"],
+                ["", "Total", "", "", "", "", "", "52.5"],
+            ],
         )
-        doc.print_(writer)
 
         pdf_parsed = excel_import_service.parse_excel_or_csv(pdf_path)
         assert len(pdf_parsed["rows"]) == 2, f"Seharusnya 2 baris produk dari PDF, dapat: {pdf_parsed}"
