@@ -57,7 +57,7 @@ class SetupWizardDialog(QDialog):
         layout.addWidget(self.error_label)
 
         # === Profil Toko ===
-        store_group = QGroupBox("1. Profil Toko (Tampil di Header & Struk)")
+        store_group = QGroupBox("1. Profil Toko (Tampil di Header && Struk)")
         store_form = QFormLayout(store_group)
         store_form.setSpacing(8)
 
@@ -110,7 +110,7 @@ class SetupWizardDialog(QDialog):
         self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self.reject)
 
-        self.submit_btn = QPushButton("Simpan & Mulai Aplikasi")
+        self.submit_btn = QPushButton("Simpan && Mulai Aplikasi")
         self.submit_btn.setObjectName("PrimaryButton")
         self.submit_btn.setMinimumHeight(38)
         self.submit_btn.setMinimumWidth(190)

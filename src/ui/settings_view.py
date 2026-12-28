@@ -163,9 +163,9 @@ class SettingsView(QWidget):
         layout.addWidget(subtitle)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_store_tab(), "1. Profil Toko & Struk")
-        self.tabs.addTab(self._build_printer_tab(), "2. Printer Thermal & Suara")
-        self.tabs.addTab(self._build_users_tab(), "3. Kelola Akun (Admin & Kasir)")
+        self.tabs.addTab(self._build_store_tab(), "1. Profil Toko && Struk")
+        self.tabs.addTab(self._build_printer_tab(), "2. Printer Thermal && Suara")
+        self.tabs.addTab(self._build_users_tab(), "3. Kelola Akun (Admin && Kasir)")
         layout.addWidget(self.tabs, 1)
 
     def _build_store_tab(self) -> QWidget:
@@ -174,7 +174,7 @@ class SettingsView(QWidget):
         vbox.setContentsMargins(14, 14, 14, 14)
         vbox.setSpacing(12)
 
-        group = QGroupBox("Identitas Toko (Dicetak pada Header & Footer Struk)")
+        group = QGroupBox("Identitas Toko (Dicetak pada Header && Footer Struk)")
         form = QFormLayout(group)
         form.setSpacing(10)
 

@@ -78,7 +78,7 @@ class StockView(QWidget):
         layout.addLayout(header_row)
 
         # === Form Restok / Mutasi Stok ===
-        form_group = QGroupBox("Form Restok & Penyesuaian Stok")
+        form_group = QGroupBox("Form Restok && Penyesuaian Stok")
         form_layout = QFormLayout(form_group)
         form_layout.setSpacing(8)
 

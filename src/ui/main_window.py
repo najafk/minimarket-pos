@@ -56,12 +56,12 @@ class HomeView(QWidget):
         steps: list[tuple[str, str, str, bool]] = []
         steps.append(("products", "1. Master Barang", "Input / Import Excel", False))
         if self.is_admin:
-            steps.append(("stock", "2. Stok / Restok", "Update Stok & HPP", False))
+            steps.append(("stock", "2. Stok / Restok", "Update Stok && HPP", False))
         steps.append(("pos", "Kasir (POS)", "Transaksi Cepat", True))
-        steps.append(("debt", "Piutang / Bon", "Pelanggan & Cicilan", False))
+        steps.append(("debt", "Piutang / Bon", "Pelanggan && Cicilan", False))
         if self.is_admin:
-            steps.append(("reports", "Laporan & Backup", "Omzet & Laba Kotor", False))
-            steps.append(("settings", "Pengaturan", "Toko, Printer & Kasir", False))
+            steps.append(("reports", "Laporan && Backup", "Omzet && Laba Kotor", False))
+            steps.append(("settings", "Pengaturan", "Toko, Printer && Kasir", False))
 
         for key, title, subtitle, is_primary in steps:
             btn = QPushButton(f"{title}\n{subtitle}")
@@ -285,7 +285,7 @@ class MainWindow(QMainWindow):
         if self.is_admin:
             self.reports_view = ReportsView()
             self._register_page(
-                "reports", "Laporan & Backup", self.reports_view, ribbon_layout
+                "reports", "Laporan && Backup", self.reports_view, ribbon_layout
             )
 
         self.settings_view: Optional[SettingsView] = None

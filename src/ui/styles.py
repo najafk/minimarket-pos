@@ -320,6 +320,21 @@ QPushButton#DangerButton:hover {
     background-color: #B91C1C;
 }
 
+QPushButton#TableDangerButton {
+    background-color: #DC2626;
+    color: #FFFFFF;
+    border: 1px solid #991B1B;
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 700;
+    min-height: 18px;
+}
+
+QPushButton#TableDangerButton:hover {
+    background-color: #B91C1C;
+}
+
 QPushButton[quickItemButton="true"] {
     background-color: #F8FAFC;
     color: #0F172A;
@@ -342,7 +357,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTextEdit {
     color: #0F172A;
     border: 1px solid #64748B;
     border-radius: 2px;
-    padding: 5px 8px;
+    padding: 4px 8px;
     min-height: 22px;
     selection-background-color: #1D4ED8;
     selection-color: #FFFFFF;
@@ -359,15 +374,27 @@ QLineEdit:read-only, QDoubleSpinBox:disabled, QSpinBox:disabled, QComboBox:disab
     border-color: #94A3B8;
 }
 
-QComboBox::drop-down {
-    border-left: 1px solid #94A3B8;
-    width: 24px;
-}
-
 QCheckBox, QRadioButton {
-    spacing: 6px;
+    spacing: 7px;
     color: #0F172A;
     background-color: transparent;
+}
+
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1px solid #475569;
+    border-radius: 3px;
+    background-color: #FFFFFF;
+}
+
+QCheckBox::indicator:hover {
+    border: 1px solid #1D4ED8;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #1D4ED8;
+    border: 1px solid #1E3A8A;
 }
 
 /* === Tables (Kotak-Kotak Grid Tegas ala Excel / SID Retail PRO) === */

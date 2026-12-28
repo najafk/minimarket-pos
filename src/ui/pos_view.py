@@ -1,12 +1,10 @@
 """Tampilan Layar Kasir (POS) bergaya SID Retail PRO v5 dengan PySide6 (Qt6).
 
-Tata letak:
-- Atas Kiri : Info Faktur & Pilihan Pelanggan
-- Atas Kanan: Display Grand Total Jumbo (LED) + Cetak Ulang (F9)
-- Baris Scan: Input Kode/Barcode (auto-focus) + Qty Cepat + F1 Cari + F2 Qty + Esc Batal
-- Tengah    : Tabel Keranjang Belanja kotak-kotak tegas (9 kolom)
-- Bawah Kiri: Tombol Cepat Barang (klik cepat produk populer/curah/grosir)
-- Bawah Kanan: Panel Pembayaran & Kembalian Langsung (Tunai / QRIS / Bon) + [F8] Simpan & Cetak
+Tata letak 2-kolom bebas tabrakan (aman di layar 1366x768 hingga 125% DPI):
+- Kolom Kiri  : Info Faktur & Pelanggan -> Baris Scan Barcode -> Tabel Keranjang Belanja (luas)
+                -> Tombol Cepat Barang (scrollable)
+- Kolom Kanan : Display Grand Total Jumbo LED -> Panel Pembayaran & Kembalian
+                (Tunai / QRIS / Bon terpisah rapi dengan QStackedWidget) -> [F8] Simpan & Cetak
 """
 
 from contextlib import closing
@@ -21,7 +19,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -32,6 +29,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -44,8 +43,11 @@ from src.services import sound_service
 from src.services.pricing_service import calculate_item_price
 from src.ui.pos_dialogs import QuantityDialog, SearchProductDialog
 from src.ui.styles import (
+    COLOR_STOCK_LOW_BG,
+    COLOR_STOCK_LOW_FG,
     COLOR_STOCK_OK_BG,
     COLOR_STOCK_OK_FG,
+    COLOR_STOCK_OUT_BG,
     COLOR_STOCK_OUT_FG,
     format_qty,
     format_rupiah,
@@ -76,6 +78,7 @@ class PosView(QWidget):
         self._cart: list[dict] = []
         self._customers_cache: list[dict] = []
         self._bayar_touched: bool = False
+        self._dp_touched: bool = False
         self._metode_bayar: str = "tunai"
 
         self._build_ui()
@@ -84,46 +87,209 @@ class PosView(QWidget):
         QTimer.singleShot(0, self.focus_barcode_input)
 
     def _build_ui(self) -> None:
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(10, 10, 10, 10)
-        root_layout.setSpacing(8)
+        root_layout = QHBoxLayout(self)
+        root_layout.setContentsMargins(10, 8, 10, 8)
+        root_layout.setSpacing(10)
 
         # =====================================================================
-        # 1. HEADER ATAS: Info Faktur (Kiri) + Display Total Jumbo LED (Kanan)
+        # KOLOM KIRI: Info Faktur, Scan Barcode, Tabel Keranjang, Tombol Cepat
         # =====================================================================
-        top_row = QHBoxLayout()
-        top_row.setSpacing(8)
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
 
-        # --- Kiri: Kotak Info Faktur & Pelanggan ---
-        info_group = QGroupBox("Info Faktur & Pelanggan")
-        info_form = QFormLayout(info_group)
-        info_form.setContentsMargins(10, 8, 10, 8)
-        info_form.setSpacing(6)
+        # --- 1. Kotak Info Faktur & Pelanggan ---
+        info_card = QFrame()
+        info_card.setObjectName("Card")
+        info_layout = QGridLayout(info_card)
+        info_layout.setContentsMargins(10, 8, 10, 8)
+        info_layout.setHorizontalSpacing(8)
+        info_layout.setVerticalSpacing(6)
 
-        faktur_kasir_row = QHBoxLayout()
-        faktur_kasir_row.setSpacing(8)
+        lbl_faktur = QLabel("No. Faktur:")
+        lbl_faktur.setStyleSheet("font-weight: 700;")
         self.faktur_input = QLineEdit()
         self.faktur_input.setReadOnly(True)
         self.faktur_input.setStyleSheet("font-weight: 700;")
 
+        lbl_kasir = QLabel("Kasir:")
+        lbl_kasir.setStyleSheet("font-weight: 700;")
         self.kasir_input = QLineEdit(
             self.current_user.get("nama") or self.current_user.get("username", "")
         )
         self.kasir_input.setReadOnly(True)
         self.kasir_input.setStyleSheet("font-weight: 700;")
 
-        faktur_kasir_row.addWidget(self.faktur_input, 1)
-        faktur_kasir_row.addWidget(QLabel("Kasir:"))
-        faktur_kasir_row.addWidget(self.kasir_input, 1)
-
+        lbl_plg = QLabel("Pelanggan:")
+        lbl_plg.setStyleSheet("font-weight: 700;")
         self.customer_combo = QComboBox()
         self.customer_combo.currentIndexChanged.connect(self._recalculate_totals)
 
-        info_form.addRow("No. Faktur:", faktur_kasir_row)
-        info_form.addRow("Pelanggan:", self.customer_combo)
-        top_row.addWidget(info_group, 1)
+        info_layout.addWidget(lbl_faktur, 0, 0)
+        info_layout.addWidget(self.faktur_input, 0, 1)
+        info_layout.addWidget(lbl_kasir, 0, 2)
+        info_layout.addWidget(self.kasir_input, 0, 3)
+        info_layout.addWidget(lbl_plg, 1, 0)
+        info_layout.addWidget(self.customer_combo, 1, 1, 1, 3)
+        info_layout.setColumnStretch(1, 3)
+        info_layout.setColumnStretch(3, 2)
+        left_col.addWidget(info_card)
 
-        # --- Kanan: Layar Display Grand Total Jumbo ---
+        # --- 2. Baris Scan Barcode + Qty Cepat + Tombol Shortcut ---
+        scan_card = QFrame()
+        scan_card.setObjectName("Card")
+        scan_vbox = QVBoxLayout(scan_card)
+        scan_vbox.setContentsMargins(10, 8, 10, 8)
+        scan_vbox.setSpacing(6)
+
+        scan_row = QHBoxLayout()
+        scan_row.setSpacing(6)
+
+        scan_lbl = QLabel("BARCODE:")
+        scan_lbl.setStyleSheet("font-weight: 800; color: #1E3A8A;")
+
+        self.barcode_input = QLineEdit()
+        self.barcode_input.setPlaceholderText(
+            "Scan barcode atau ketik nama barang lalu tekan Enter..."
+        )
+        self.barcode_input.setMinimumHeight(32)
+        barcode_font = QFont()
+        barcode_font.setPointSize(11)
+        barcode_font.setBold(True)
+        self.barcode_input.setFont(barcode_font)
+        self.barcode_input.returnPressed.connect(self._handle_barcode_enter)
+
+        self.quick_qty_spin = FlexDoubleSpinBox()
+        self.quick_qty_spin.setRange(1.0, 10000.0)
+        self.quick_qty_spin.setDecimals(0)
+        self.quick_qty_spin.setValue(1.0)
+        self.quick_qty_spin.setFixedWidth(68)
+        self.quick_qty_spin.setMinimumHeight(32)
+        self.quick_qty_spin.enter_pressed.connect(self._handle_barcode_enter)
+
+        self.add_scan_btn = QPushButton("+ Masuk")
+        self.add_scan_btn.setObjectName("PrimaryButton")
+        self.add_scan_btn.setMinimumHeight(32)
+        self.add_scan_btn.clicked.connect(self._handle_barcode_enter)
+
+        scan_row.addWidget(scan_lbl)
+        scan_row.addWidget(self.barcode_input, 1)
+        scan_row.addWidget(QLabel("Qty:"))
+        scan_row.addWidget(self.quick_qty_spin)
+        scan_row.addWidget(self.add_scan_btn)
+
+        shortcut_row = QHBoxLayout()
+        shortcut_row.setSpacing(6)
+
+        self.search_btn = QPushButton("[F1] Cari Barang")
+        self.search_btn.setMinimumHeight(28)
+        self.search_btn.clicked.connect(self._open_search_dialog)
+
+        self.edit_qty_btn = QPushButton("[F2] Ubah Qty")
+        self.edit_qty_btn.setMinimumHeight(28)
+        self.edit_qty_btn.clicked.connect(self._edit_selected_qty)
+
+        self.clear_btn = QPushButton("[Esc] Kosongkan Keranjang")
+        self.clear_btn.setObjectName("DangerButton")
+        self.clear_btn.setMinimumHeight(28)
+        self.clear_btn.clicked.connect(self._handle_clear_cart)
+
+        shortcut_row.addWidget(self.search_btn)
+        shortcut_row.addWidget(self.edit_qty_btn)
+        shortcut_row.addStretch(1)
+        shortcut_row.addWidget(self.clear_btn)
+
+        scan_vbox.addLayout(scan_row)
+        scan_vbox.addLayout(shortcut_row)
+        left_col.addWidget(scan_card)
+
+        # --- 3. Tabel Keranjang Belanja Kotak-Kotak Tegas ---
+        self.cart_table = QTableWidget(0, 9)
+        self.cart_table.setMinimumHeight(180)
+        self.cart_table.setHorizontalHeaderLabels(
+            [
+                "No",
+                "Kode",
+                "Nama Barang",
+                "Qty",
+                "Sat",
+                "Harga",
+                "Status",
+                "Subtotal",
+                "Aksi",
+            ]
+        )
+        self.cart_table.setShowGrid(True)
+        self.cart_table.setAlternatingRowColors(True)
+        self.cart_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.cart_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.cart_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.cart_table.verticalHeader().setVisible(False)
+        self.cart_table.horizontalHeader().setMinimumSectionSize(32)
+        self.cart_table.horizontalHeader().setSectionResizeMode(
+            self.COL_NAMA, QHeaderView.ResizeMode.Stretch
+        )
+        for col in (
+            self.COL_NO,
+            self.COL_BARCODE,
+            self.COL_QTY,
+            self.COL_SATUAN,
+            self.COL_HARGA,
+            self.COL_STATUS,
+            self.COL_SUBTOTAL,
+        ):
+            self.cart_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        self.cart_table.horizontalHeader().setSectionResizeMode(
+            self.COL_AKSI, QHeaderView.ResizeMode.Fixed
+        )
+        self.cart_table.setColumnWidth(self.COL_AKSI, 70)
+        self.cart_table.doubleClicked.connect(self._edit_selected_qty)
+        left_col.addWidget(self.cart_table, 1)
+
+        # --- 4. Tombol Cepat Barang (Rapi, Terbatas Tinggi, Bisa Scroll) ---
+        quick_card = QFrame()
+        quick_card.setObjectName("Card")
+        quick_card.setMaximumHeight(138)
+        quick_card_vbox = QVBoxLayout(quick_card)
+        quick_card_vbox.setContentsMargins(10, 6, 10, 8)
+        quick_card_vbox.setSpacing(6)
+
+        quick_hdr = QLabel("Tombol Cepat Barang (Klik Langsung untuk Tambah)")
+        quick_hdr.setStyleSheet("font-size: 12px; font-weight: 800; color: #1E3A8A;")
+        quick_card_vbox.addWidget(quick_hdr)
+
+        quick_scroll = QScrollArea()
+        quick_scroll.setWidgetResizable(True)
+        quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        quick_scroll.setStyleSheet("QScrollArea { background-color: #FFFFFF; border: none; }")
+        quick_container = QWidget()
+        quick_container.setObjectName("QuickContainer")
+        quick_container.setStyleSheet("QWidget#QuickContainer { background-color: #FFFFFF; }")
+        self.quick_grid_layout = QGridLayout(quick_container)
+        self.quick_grid_layout.setContentsMargins(0, 0, 2, 0)
+        self.quick_grid_layout.setSpacing(6)
+        quick_scroll.setWidget(quick_container)
+        quick_card_vbox.addWidget(quick_scroll, 1)
+
+        left_col.addWidget(quick_card)
+        root_layout.addLayout(left_col, 3)
+
+        # =====================================================================
+        # KOLOM KANAN: Display Total LED + Panel Pembayaran & Kembalian Penuh
+        # =====================================================================
+        right_widget = QWidget()
+        right_widget.setMinimumWidth(360)
+        right_widget.setMaximumWidth(440)
+        right_col = QVBoxLayout(right_widget)
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(8)
+
+        # --- A. Layar Display Grand Total Jumbo LED ---
         led_box = QFrame()
         led_box.setObjectName("LedTotalBox")
         led_layout = QVBoxLayout(led_box)
@@ -145,8 +311,10 @@ class PosView(QWidget):
         self.grand_total_label.setAlignment(Qt.AlignmentFlag.AlignRight)
 
         led_bottom = QHBoxLayout()
+        led_bottom.setSpacing(6)
         self.last_trx_label = QLabel("Siap scan barcode...")
         self.last_trx_label.setObjectName("LedMetaLabel")
+        self.last_trx_label.setWordWrap(True)
 
         self.reprint_btn = QPushButton("[F9] Cetak Ulang")
         self.reprint_btn.setEnabled(False)
@@ -159,134 +327,18 @@ class PosView(QWidget):
         led_layout.addLayout(led_top)
         led_layout.addWidget(self.grand_total_label)
         led_layout.addLayout(led_bottom)
-        top_row.addWidget(led_box, 1)
+        right_col.addWidget(led_box)
 
-        root_layout.addLayout(top_row)
+        # --- B. Panel Pembayaran & Kembalian (Dengan Scroll Aman + QStackedWidget) ---
+        pay_card = QFrame()
+        pay_card.setObjectName("Card")
+        pay_outer = QVBoxLayout(pay_card)
+        pay_outer.setContentsMargins(12, 10, 12, 10)
+        pay_outer.setSpacing(8)
 
-        # =====================================================================
-        # 2. BARIS INPUT KODE / BARCODE + QTY CEPAT + SHORTCUT BUTTONS
-        # =====================================================================
-        scan_card = QFrame()
-        scan_card.setObjectName("Card")
-        scan_layout = QHBoxLayout(scan_card)
-        scan_layout.setContentsMargins(10, 8, 10, 8)
-        scan_layout.setSpacing(8)
-
-        scan_lbl = QLabel("KODE / BARCODE:")
-        scan_lbl.setStyleSheet("font-weight: 800; color: #1E3A8A;")
-
-        self.barcode_input = QLineEdit()
-        self.barcode_input.setPlaceholderText(
-            "Scan barcode atau ketik nama barang lalu tekan Enter..."
-        )
-        self.barcode_input.setMinimumHeight(34)
-        barcode_font = QFont()
-        barcode_font.setPointSize(11)
-        barcode_font.setBold(True)
-        self.barcode_input.setFont(barcode_font)
-        self.barcode_input.returnPressed.connect(self._handle_barcode_enter)
-
-        self.quick_qty_spin = FlexDoubleSpinBox()
-        self.quick_qty_spin.setRange(1.0, 10000.0)
-        self.quick_qty_spin.setDecimals(0)
-        self.quick_qty_spin.setValue(1.0)
-        self.quick_qty_spin.setFixedWidth(74)
-        self.quick_qty_spin.setMinimumHeight(32)
-        self.quick_qty_spin.enter_pressed.connect(self._handle_barcode_enter)
-
-        self.add_scan_btn = QPushButton("+ Masuk")
-        self.add_scan_btn.setObjectName("PrimaryButton")
-        self.add_scan_btn.setMinimumHeight(32)
-        self.add_scan_btn.clicked.connect(self._handle_barcode_enter)
-
-        self.search_btn = QPushButton("[F1] Cari Barang")
-        self.search_btn.setMinimumHeight(32)
-        self.search_btn.clicked.connect(self._open_search_dialog)
-
-        self.edit_qty_btn = QPushButton("[F2] Ubah Qty")
-        self.edit_qty_btn.setMinimumHeight(32)
-        self.edit_qty_btn.clicked.connect(self._edit_selected_qty)
-
-        self.clear_btn = QPushButton("[Esc] Batal")
-        self.clear_btn.setObjectName("DangerButton")
-        self.clear_btn.setMinimumHeight(32)
-        self.clear_btn.clicked.connect(self._handle_clear_cart)
-
-        scan_layout.addWidget(scan_lbl)
-        scan_layout.addWidget(self.barcode_input, 1)
-        scan_layout.addWidget(QLabel("Qty:"))
-        scan_layout.addWidget(self.quick_qty_spin)
-        scan_layout.addWidget(self.add_scan_btn)
-        scan_layout.addWidget(self.search_btn)
-        scan_layout.addWidget(self.edit_qty_btn)
-        scan_layout.addWidget(self.clear_btn)
-        root_layout.addWidget(scan_card)
-
-        # =====================================================================
-        # 3. TABEL KERANJANG BELANJA KOTAK-KOTAK TEGAS
-        # =====================================================================
-        self.cart_table = QTableWidget(0, 9)
-        self.cart_table.setMinimumHeight(180)
-        self.cart_table.setHorizontalHeaderLabels(
-            [
-                "No",
-                "Kode / Barcode",
-                "Nama Barang",
-                "Qty",
-                "Satuan",
-                "Harga Satuan",
-                "Status",
-                "Subtotal",
-                "Aksi",
-            ]
-        )
-        self.cart_table.setShowGrid(True)
-        self.cart_table.setAlternatingRowColors(True)
-        self.cart_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.cart_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.cart_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.cart_table.verticalHeader().setVisible(False)
-        self.cart_table.horizontalHeader().setSectionResizeMode(
-            self.COL_NAMA, QHeaderView.ResizeMode.Stretch
-        )
-        for col in (
-            self.COL_NO,
-            self.COL_BARCODE,
-            self.COL_QTY,
-            self.COL_SATUAN,
-            self.COL_HARGA,
-            self.COL_STATUS,
-            self.COL_SUBTOTAL,
-            self.COL_AKSI,
-        ):
-            self.cart_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
-            )
-        self.cart_table.doubleClicked.connect(self._edit_selected_qty)
-        root_layout.addWidget(self.cart_table, 1)
-
-        # =====================================================================
-        # 4. PANEL BAWAH: Tombol Cepat Barang (Kiri) + Pembayaran Langsung (Kanan)
-        # =====================================================================
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-
-        # --- Bawah Kiri: Tombol Cepat Barang ---
-        quick_group = QGroupBox("Tombol Cepat Barang (Klik Langsung untuk Tambah)")
-        self.quick_grid_layout = QGridLayout(quick_group)
-        self.quick_grid_layout.setContentsMargins(8, 6, 8, 6)
-        self.quick_grid_layout.setSpacing(6)
-        bottom_row.addWidget(quick_group, 3)
-
-        # --- Bawah Kanan: Pembayaran & Kembalian Langsung ---
-        pay_group = QGroupBox("Pembayaran & Kembalian")
-        pay_vbox = QVBoxLayout(pay_group)
-        pay_vbox.setContentsMargins(10, 6, 10, 8)
-        pay_vbox.setSpacing(6)
+        pay_header = QLabel("PEMBAYARAN & KEMBALIAN")
+        pay_header.setStyleSheet("font-size: 12px; font-weight: 800; color: #1E3A8A;")
+        pay_outer.addWidget(pay_header)
 
         # Pilihan Metode Bayar (Tunai / QRIS / Bon)
         method_row = QHBoxLayout()
@@ -304,20 +356,22 @@ class PosView(QWidget):
         ):
             btn.setCheckable(True)
             btn.setProperty("methodButton", True)
+            btn.setMinimumHeight(32)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, m=key: self._set_payment_method(m))
             self.method_group.addButton(btn)
             method_row.addWidget(btn)
         self.btn_tunai.setChecked(True)
-        pay_vbox.addLayout(method_row)
+        pay_outer.addLayout(method_row)
 
-        # Form Nominal Pembayaran
-        pay_form = QFormLayout()
-        pay_form.setSpacing(5)
+        # Ringkasan Sub Total & Diskon (Selalu Terlihat Rapi)
+        summary_form = QFormLayout()
+        summary_form.setContentsMargins(0, 2, 0, 2)
+        summary_form.setSpacing(6)
 
         self.subtotal_label = QLabel("Rp 0")
-        self.subtotal_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.subtotal_label.setStyleSheet("font-weight: 700;")
+        self.subtotal_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.subtotal_label.setStyleSheet("font-size: 14px; font-weight: 800;")
 
         self.diskon_spin = FlexDoubleSpinBox()
         self.diskon_spin.setRange(0.0, 100_000_000.0)
@@ -325,47 +379,127 @@ class PosView(QWidget):
         self.diskon_spin.setSingleStep(500.0)
         self.diskon_spin.setPrefix("Rp ")
         self.diskon_spin.setGroupSeparatorShown(True)
+        self.diskon_spin.setMinimumHeight(30)
         self.diskon_spin.valueChanged.connect(self._on_diskon_changed)
 
-        self.bayar_title_label = QLabel("Bayar Tunai:")
+        summary_form.addRow("Sub Total:", self.subtotal_label)
+        summary_form.addRow("Diskon (Rp):", self.diskon_spin)
+        pay_outer.addLayout(summary_form)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setStyleSheet("color: #CBD5E1;")
+        pay_outer.addWidget(divider)
+
+        # Area Metode Spesifik (QStackedWidget: 0=Tunai, 1=QRIS, 2=Bon)
+        self.method_stack = QStackedWidget()
+        self.method_stack.setStyleSheet("QStackedWidget { background-color: #FFFFFF; }")
+        self.method_stack.addWidget(self._build_tunai_page())
+        self.method_stack.addWidget(self._build_qris_page())
+        self.method_stack.addWidget(self._build_bon_page())
+        pay_outer.addWidget(self.method_stack, 1)
+
+        # Tombol Utama Simpan & Cetak (Selalu Tetap di Bawah)
+        self.pay_btn = QPushButton("[F8] SIMPAN && CETAK STRUK")
+        self.pay_btn.setObjectName("SuccessButton")
+        self.pay_btn.setMinimumHeight(42)
+        self.pay_btn.setStyleSheet("font-size: 14px; font-weight: 800;")
+        self.pay_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pay_btn.clicked.connect(self._handle_checkout)
+        pay_outer.addWidget(self.pay_btn)
+
+        right_col.addWidget(pay_card, 1)
+        root_layout.addWidget(right_widget)
+
+    def _build_tunai_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("TunaiPage")
+        page.setStyleSheet("QWidget#TunaiPage { background-color: #FFFFFF; }")
+        vbox = QVBoxLayout(page)
+        vbox.setContentsMargins(0, 4, 0, 4)
+        vbox.setSpacing(8)
+
+        bayar_lbl = QLabel("Uang Tunai Diterima:")
+        bayar_lbl.setStyleSheet("font-weight: 700;")
+        vbox.addWidget(bayar_lbl)
+
         self.bayar_spin = FlexDoubleSpinBox()
         self.bayar_spin.setRange(0.0, 1_000_000_000.0)
         self.bayar_spin.setDecimals(0)
         self.bayar_spin.setSingleStep(1000.0)
         self.bayar_spin.setPrefix("Rp ")
         self.bayar_spin.setGroupSeparatorShown(True)
+        self.bayar_spin.setMinimumHeight(36)
         bayar_font = QFont()
-        bayar_font.setPointSize(11)
+        bayar_font.setPointSize(13)
         bayar_font.setBold(True)
         self.bayar_spin.setFont(bayar_font)
         self.bayar_spin.valueChanged.connect(self._on_bayar_changed)
         self.bayar_spin.enter_pressed.connect(self._handle_checkout)
+        vbox.addWidget(self.bayar_spin)
 
-        # Tombol nominal cepat (khusus tunai)
-        self.quick_cash_widget = QWidget()
-        quick_cash_row = QHBoxLayout(self.quick_cash_widget)
-        quick_cash_row.setContentsMargins(0, 0, 0, 0)
-        quick_cash_row.setSpacing(4)
-        self.btn_cash_pas = QPushButton("Pas")
-        self.btn_cash_pas.clicked.connect(lambda: self._set_quick_cash(self._current_grand_total()))
+        # Tombol nominal cepat
+        quick_cash_row = QHBoxLayout()
+        quick_cash_row.setSpacing(6)
+        self.btn_cash_pas = QPushButton("Uang Pas")
+        self.btn_cash_pas.setMinimumHeight(30)
+        self.btn_cash_pas.clicked.connect(
+            lambda: self._set_quick_cash(self._current_grand_total())
+        )
         quick_cash_row.addWidget(self.btn_cash_pas)
         for lbl, amt in (("20rb", 20000.0), ("50rb", 50000.0), ("100rb", 100000.0)):
             qbtn = QPushButton(lbl)
+            qbtn.setMinimumHeight(30)
             qbtn.clicked.connect(lambda _c=False, v=amt: self._set_quick_cash(v))
             quick_cash_row.addWidget(qbtn)
+        vbox.addLayout(quick_cash_row)
 
-        # Kontrol konfirmasi & notifikasi suara QRIS
-        self.qris_controls_widget = QWidget()
-        qris_vbox = QVBoxLayout(self.qris_controls_widget)
-        qris_vbox.setContentsMargins(0, 0, 0, 0)
-        qris_vbox.setSpacing(4)
+        # Kotak Kembalian / Kurang Bayar
+        self.tunai_result_box = QFrame()
+        self.tunai_result_box.setObjectName("TunaiResultBox")
+        self.tunai_result_box.setStyleSheet(
+            f"QFrame#TunaiResultBox {{ background-color: {COLOR_STOCK_OK_BG}; "
+            "border: 1px solid #86EFAC; border-radius: 4px; }"
+        )
+        res_layout = QHBoxLayout(self.tunai_result_box)
+        res_layout.setContentsMargins(10, 8, 10, 8)
+        self.tunai_result_title = QLabel("KEMBALIAN:")
+        self.tunai_result_title.setStyleSheet(
+            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+        )
+        self.tunai_result_value = QLabel("Rp 0")
+        self.tunai_result_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tunai_result_value.setStyleSheet(
+            f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+        )
+        res_layout.addWidget(self.tunai_result_title)
+        res_layout.addWidget(self.tunai_result_value, 1)
+        vbox.addWidget(self.tunai_result_box)
+
+        vbox.addStretch(1)
+        return page
+
+    def _build_qris_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("QrisPage")
+        page.setStyleSheet("QWidget#QrisPage { background-color: #FFFFFF; }")
+        vbox = QVBoxLayout(page)
+        vbox.setContentsMargins(0, 4, 0, 4)
+        vbox.setSpacing(8)
+
+        self.qris_amount_label = QLabel("Tagihan QRIS: Rp 0")
+        self.qris_amount_label.setStyleSheet(
+            "background-color: #EFF6FF; color: #1E3A8A; border: 1px solid #93C5FD; "
+            "border-radius: 4px; padding: 8px 10px; font-size: 14px; font-weight: 800;"
+        )
+        vbox.addWidget(self.qris_amount_label)
 
         self.qris_confirm_cb = QCheckBox("Dana QRIS sudah masuk sesuai total tagihan")
         self.qris_confirm_cb.setStyleSheet("font-weight: 700;")
         self.qris_confirm_cb.toggled.connect(self._recalculate_totals)
+        vbox.addWidget(self.qris_confirm_cb)
 
         qris_sound_row = QHBoxLayout()
-        qris_sound_row.setContentsMargins(0, 0, 0, 0)
         qris_sound_row.setSpacing(6)
         self.qris_sound_cb = QCheckBox("Notifikasi suara QRIS")
         self.qris_sound_cb.setChecked(True)
@@ -373,44 +507,73 @@ class PosView(QWidget):
         self.test_qris_sound_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.test_qris_sound_btn.clicked.connect(self._handle_test_qris_sound)
         qris_sound_row.addWidget(self.qris_sound_cb)
-        qris_sound_row.addWidget(self.test_qris_sound_btn)
         qris_sound_row.addStretch(1)
+        qris_sound_row.addWidget(self.test_qris_sound_btn)
+        vbox.addLayout(qris_sound_row)
 
-        qris_vbox.addWidget(self.qris_confirm_cb)
-        qris_vbox.addLayout(qris_sound_row)
-        self.qris_controls_widget.setVisible(False)
-
-        self.change_title_label = QLabel("Kembalian:")
-        self.change_title_label.setStyleSheet("font-weight: 800;")
-        self.change_value_label = QLabel("Rp 0")
-        self.change_value_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.change_value_label.setStyleSheet(
-            f"font-size: 16px; font-weight: 800; color: {COLOR_STOCK_OK_FG};"
+        self.qris_status_box = QLabel("STATUS: Belum Dikonfirmasi")
+        self.qris_status_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qris_status_box.setStyleSheet(
+            f"background-color: {COLOR_STOCK_LOW_BG}; color: {COLOR_STOCK_LOW_FG}; "
+            "border: 1px solid #FCD34D; border-radius: 4px; padding: 8px; "
+            "font-size: 13px; font-weight: 800;"
         )
+        vbox.addWidget(self.qris_status_box)
 
-        pay_form.addRow("Sub Total:", self.subtotal_label)
-        pay_form.addRow("Diskon (Rp):", self.diskon_spin)
-        pay_form.addRow(self.bayar_title_label, self.bayar_spin)
-        pay_form.addRow("", self.quick_cash_widget)
-        pay_form.addRow("", self.qris_controls_widget)
-        pay_form.addRow(self.change_title_label, self.change_value_label)
-        pay_vbox.addLayout(pay_form)
+        vbox.addStretch(1)
+        return page
+
+    def _build_bon_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("BonPage")
+        page.setStyleSheet("QWidget#BonPage { background-color: #FFFFFF; }")
+        vbox = QVBoxLayout(page)
+        vbox.setContentsMargins(0, 4, 0, 4)
+        vbox.setSpacing(8)
+
+        dp_lbl = QLabel("DP / Bayar Awal (Rp 0 jika Bon Penuh):")
+        dp_lbl.setStyleSheet("font-weight: 700;")
+        vbox.addWidget(dp_lbl)
+
+        self.dp_spin = FlexDoubleSpinBox()
+        self.dp_spin.setRange(0.0, 1_000_000_000.0)
+        self.dp_spin.setDecimals(0)
+        self.dp_spin.setSingleStep(5000.0)
+        self.dp_spin.setPrefix("Rp ")
+        self.dp_spin.setGroupSeparatorShown(True)
+        self.dp_spin.setMinimumHeight(34)
+        self.dp_spin.valueChanged.connect(self._on_dp_changed)
+        self.dp_spin.enter_pressed.connect(self._handle_checkout)
+        vbox.addWidget(self.dp_spin)
+
+        # Kotak Sisa Utang Nota
+        self.bon_result_box = QFrame()
+        self.bon_result_box.setObjectName("BonResultBox")
+        self.bon_result_box.setStyleSheet(
+            f"QFrame#BonResultBox {{ background-color: {COLOR_STOCK_LOW_BG}; "
+            "border: 1px solid #FCD34D; border-radius: 4px; }"
+        )
+        bon_res_layout = QHBoxLayout(self.bon_result_box)
+        bon_res_layout.setContentsMargins(10, 8, 10, 8)
+        bon_res_title = QLabel("SISA UTANG NOTA:")
+        bon_res_title.setStyleSheet(
+            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
+        )
+        self.bon_sisa_value = QLabel("Rp 0")
+        self.bon_sisa_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.bon_sisa_value.setStyleSheet(
+            f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
+        )
+        bon_res_layout.addWidget(bon_res_title)
+        bon_res_layout.addWidget(self.bon_sisa_value, 1)
+        vbox.addWidget(self.bon_result_box)
 
         self.bon_status_label = QLabel("")
         self.bon_status_label.setWordWrap(True)
-        self.bon_status_label.setVisible(False)
-        pay_vbox.addWidget(self.bon_status_label)
+        vbox.addWidget(self.bon_status_label)
 
-        self.pay_btn = QPushButton("[F8] SIMPAN && CETAK STRUK")
-        self.pay_btn.setObjectName("SuccessButton")
-        self.pay_btn.setMinimumHeight(38)
-        self.pay_btn.setStyleSheet("font-size: 13px; font-weight: 800;")
-        self.pay_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pay_btn.clicked.connect(self._handle_checkout)
-        pay_vbox.addWidget(self.pay_btn)
-
-        bottom_row.addWidget(pay_group, 2)
-        root_layout.addLayout(bottom_row)
+        vbox.addStretch(1)
+        return page
 
     def _setup_shortcuts(self) -> None:
         self.shortcut_search = QShortcut(QKeySequence("F1"), self)
@@ -487,17 +650,17 @@ class PosView(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-        products = product_repo.list_products(active_only=True)[:9]
+        products = product_repo.list_products(active_only=True)[:12]
         if not products:
             empty_box = QWidget()
+            empty_box.setStyleSheet("background-color: #FFFFFF;")
             empty_vbox = QVBoxLayout(empty_box)
-            empty_vbox.setContentsMargins(12, 12, 12, 12)
-            empty_vbox.setSpacing(8)
+            empty_vbox.setContentsMargins(8, 6, 8, 6)
+            empty_vbox.setSpacing(6)
             empty_vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             msg = QLabel(
-                "Belum ada barang di database.\n"
-                "Tambahkan produk baru atau import dari Excel/CSV terlebih dahulu."
+                "Belum ada barang di database. Tambahkan produk baru atau import dari Excel/CSV."
             )
             msg.setObjectName("MutedLabel")
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -697,6 +860,8 @@ class PosView(QWidget):
         self._recalculate_totals()
 
     def _render_cart_table(self, select_row: Optional[int] = None) -> None:
+        self.cart_table.clearContents()
+        self.cart_table.setRowCount(0)
         self.cart_table.setRowCount(len(self._cart))
 
         bold_font = QFont()
@@ -745,8 +910,13 @@ class PosView(QWidget):
                 self.cart_table.setItem(row_idx, col_idx, cell)
 
             del_btn = QPushButton("Hapus")
-            del_btn.setObjectName("DangerButton")
-            del_btn.setFixedHeight(26)
+            del_btn.setObjectName("TableDangerButton")
+            del_btn.setStyleSheet(
+                "QPushButton#TableDangerButton { background-color: #DC2626; color: #FFFFFF; "
+                "border: 1px solid #991B1B; border-radius: 3px; font-size: 11px; "
+                "font-weight: 700; padding: 0px 2px; margin: 3px 3px; }"
+                "QPushButton#TableDangerButton:hover { background-color: #B91C1C; }"
+            )
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             del_btn.clicked.connect(
                 lambda _checked=False, pid=int(item["product_id"]): self._remove_cart_item(pid)
@@ -813,8 +983,14 @@ class PosView(QWidget):
     def _set_payment_method(self, method: str) -> None:
         self._metode_bayar = method
         self._bayar_touched = False
+        self._dp_touched = False
 
-        if method == "bon":
+        if method == "tunai":
+            self.method_stack.setCurrentIndex(0)
+        elif method == "qris":
+            self.method_stack.setCurrentIndex(1)
+        else:
+            self.method_stack.setCurrentIndex(2)
             current = self._selected_customer()
             if current is None or float(current["limit_utang"]) <= 0:
                 for cust in self._customers_cache:
@@ -832,10 +1008,15 @@ class PosView(QWidget):
 
     def _on_diskon_changed(self) -> None:
         self._bayar_touched = False
+        self._dp_touched = False
         self._recalculate_totals()
 
     def _on_bayar_changed(self) -> None:
         self._bayar_touched = True
+        self._recalculate_totals()
+
+    def _on_dp_changed(self) -> None:
+        self._dp_touched = True
         self._recalculate_totals()
 
     def _current_subtotal(self) -> float:
@@ -858,86 +1039,98 @@ class PosView(QWidget):
         self.item_count_label.setText(f"{len(self._cart)} item")
         self.subtotal_label.setText(format_rupiah(subtotal))
         self.grand_total_label.setText(format_rupiah(grand_total))
+        self.qris_amount_label.setText(f"Tagihan QRIS: {format_rupiah(grand_total)}")
 
-        is_tunai = self._metode_bayar == "tunai"
-        is_qris = self._metode_bayar == "qris"
-        is_bon = self._metode_bayar == "bon"
-
-        self.bayar_title_label.setVisible(not is_qris)
-        self.bayar_spin.setVisible(not is_qris)
-        self.quick_cash_widget.setVisible(is_tunai)
-        self.qris_controls_widget.setVisible(is_qris)
-
+        # Sinkronkan nilai default bayar & DP
         self.bayar_spin.blockSignals(True)
-        if is_bon:
-            self.bayar_title_label.setText("DP / Bayar Awal:")
-            self.bayar_spin.setMaximum(grand_total)
-            if not self._bayar_touched:
-                self.bayar_spin.setValue(0.0)
-        elif is_tunai:
-            self.bayar_title_label.setText("Bayar Tunai:")
-            self.bayar_spin.setMaximum(1_000_000_000.0)
-            if not self._bayar_touched:
-                self.bayar_spin.setValue(grand_total)
+        if not self._bayar_touched:
+            self.bayar_spin.setValue(grand_total)
         self.bayar_spin.blockSignals(False)
 
-        bayar_val = round(float(self.bayar_spin.value()), 2)
+        self.dp_spin.blockSignals(True)
+        self.dp_spin.setMaximum(grand_total)
+        if not self._dp_touched:
+            self.dp_spin.setValue(0.0)
+        elif self.dp_spin.value() > grand_total:
+            self.dp_spin.setValue(grand_total)
+        self.dp_spin.blockSignals(False)
+
         has_items = len(self._cart) > 0
         can_checkout = has_items
 
-        if is_tunai:
-            self.bon_status_label.setVisible(False)
-            self.change_title_label.setText("Kembalian:")
+        if self._metode_bayar == "tunai":
+            bayar_val = round(float(self.bayar_spin.value()), 2)
             diff = round(bayar_val - grand_total, 2)
             if diff >= 0:
-                self.change_value_label.setText(format_rupiah(diff))
-                self.change_value_label.setStyleSheet(
-                    f"font-size: 16px; font-weight: 800; color: {COLOR_STOCK_OK_FG};"
+                self.tunai_result_box.setStyleSheet(
+                    f"QFrame#TunaiResultBox {{ background-color: {COLOR_STOCK_OK_BG}; "
+                    "border: 1px solid #86EFAC; border-radius: 4px; }"
+                )
+                self.tunai_result_title.setText("KEMBALIAN:")
+                self.tunai_result_title.setStyleSheet(
+                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+                )
+                self.tunai_result_value.setText(format_rupiah(diff))
+                self.tunai_result_value.setStyleSheet(
+                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
                 )
             else:
-                self.change_value_label.setText(f"Kurang {format_rupiah(abs(diff))}")
-                self.change_value_label.setStyleSheet(
-                    f"font-size: 15px; font-weight: 800; color: {COLOR_STOCK_OUT_FG};"
+                self.tunai_result_box.setStyleSheet(
+                    f"QFrame#TunaiResultBox {{ background-color: {COLOR_STOCK_OUT_BG}; "
+                    "border: 1px solid #FCA5A5; border-radius: 4px; }"
+                )
+                self.tunai_result_title.setText("KURANG BAYAR:")
+                self.tunai_result_title.setStyleSheet(
+                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
+                )
+                self.tunai_result_value.setText(format_rupiah(abs(diff)))
+                self.tunai_result_value.setStyleSheet(
+                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
                 )
                 can_checkout = False
-        elif is_qris:
-            self.bon_status_label.setVisible(False)
-            self.change_title_label.setText("Status QRIS:")
+        elif self._metode_bayar == "qris":
             if self.qris_confirm_cb.isChecked():
-                self.change_value_label.setText("LUNAS (Siap Simpan)")
-                self.change_value_label.setStyleSheet(
-                    f"font-size: 14px; font-weight: 800; color: {COLOR_STOCK_OK_FG};"
+                self.qris_status_box.setText("STATUS: LUNAS — Siap Simpan & Bunyikan Suara")
+                self.qris_status_box.setStyleSheet(
+                    f"background-color: {COLOR_STOCK_OK_BG}; color: {COLOR_STOCK_OK_FG}; "
+                    "border: 1px solid #86EFAC; border-radius: 4px; padding: 8px; "
+                    "font-size: 13px; font-weight: 800;"
                 )
             else:
-                self.change_value_label.setText("Belum Dikonfirmasi")
-                self.change_value_label.setStyleSheet(
-                    "font-size: 14px; font-weight: 800; color: #B45309;"
+                self.qris_status_box.setText("STATUS: Centang Konfirmasi Dana QRIS Dulu")
+                self.qris_status_box.setStyleSheet(
+                    f"background-color: {COLOR_STOCK_LOW_BG}; color: {COLOR_STOCK_LOW_FG}; "
+                    "border: 1px solid #FCD34D; border-radius: 4px; padding: 8px; "
+                    "font-size: 13px; font-weight: 800;"
                 )
                 can_checkout = False
         else:
-            self.change_title_label.setText("Sisa Utang Nota:")
-            sisa_nota = round(max(0.0, grand_total - min(grand_total, bayar_val)), 2)
-            self.change_value_label.setText(format_rupiah(sisa_nota))
+            dp_val = round(float(self.dp_spin.value()), 2)
+            sisa_nota = round(max(0.0, grand_total - min(grand_total, dp_val)), 2)
+            self.bon_sisa_value.setText(format_rupiah(sisa_nota))
             cust = self._selected_customer()
             if cust is None:
                 msg = (
                     "Belum ada pelanggan terdaftar. Tambahkan pelanggan di menu Piutang / Bon."
                     if not self._customers_cache
-                    else "Pilih pelanggan (bukan Pelanggan Umum) untuk transaksi Bon."
+                    else "Pilih pelanggan (bukan Pelanggan Umum) di bagian atas untuk transaksi Bon."
                 )
                 self.bon_status_label.setText(msg)
                 self.bon_status_label.setObjectName("ErrorLabel")
                 self.bon_status_label.style().unpolish(self.bon_status_label)
                 self.bon_status_label.style().polish(self.bon_status_label)
-                self.bon_status_label.setVisible(True)
                 can_checkout = False
             else:
                 total_utang = round(float(cust["total_utang"]), 2)
                 limit_utang = round(float(cust["limit_utang"]), 2)
                 projected = round(total_utang + sisa_nota, 2)
                 if sisa_nota > 0 and projected > limit_utang:
-                    self.change_value_label.setStyleSheet(
-                        f"font-size: 16px; font-weight: 800; color: {COLOR_STOCK_OUT_FG};"
+                    self.bon_result_box.setStyleSheet(
+                        f"QFrame#BonResultBox {{ background-color: {COLOR_STOCK_OUT_BG}; "
+                        "border: 1px solid #FCA5A5; border-radius: 4px; }"
+                    )
+                    self.bon_sisa_value.setStyleSheet(
+                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
                     )
                     self.bon_status_label.setText(
                         f"MELEBIHI LIMIT! Estimasi utang {cust['nama']} "
@@ -946,17 +1139,21 @@ class PosView(QWidget):
                     self.bon_status_label.setObjectName("ErrorLabel")
                     can_checkout = False
                 else:
-                    self.change_value_label.setStyleSheet(
-                        "font-size: 16px; font-weight: 800; color: #B45309;"
+                    self.bon_result_box.setStyleSheet(
+                        f"QFrame#BonResultBox {{ background-color: {COLOR_STOCK_LOW_BG}; "
+                        "border: 1px solid #FCD34D; border-radius: 4px; }"
+                    )
+                    self.bon_sisa_value.setStyleSheet(
+                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
                     )
                     self.bon_status_label.setText(
-                        f"Pelanggan: {cust['nama']} • Estimasi Utang: "
-                        f"{format_rupiah(projected)} / Limit: {format_rupiah(limit_utang)}"
+                        f"Pelanggan: {cust['nama']}\n"
+                        f"Estimasi Total Utang: {format_rupiah(projected)} / "
+                        f"Limit: {format_rupiah(limit_utang)}"
                     )
                     self.bon_status_label.setObjectName("MutedLabel")
                 self.bon_status_label.style().unpolish(self.bon_status_label)
                 self.bon_status_label.style().polish(self.bon_status_label)
-                self.bon_status_label.setVisible(True)
 
         self.pay_btn.setEnabled(can_checkout)
         self.edit_qty_btn.setEnabled(has_items)
@@ -983,9 +1180,11 @@ class PosView(QWidget):
         self._cart.clear()
         self.diskon_spin.setValue(0.0)
         self._bayar_touched = False
+        self._dp_touched = False
         self.qris_confirm_cb.setChecked(False)
         self._metode_bayar = "tunai"
         self.btn_tunai.setChecked(True)
+        self.method_stack.setCurrentIndex(0)
         self.customer_combo.setCurrentIndex(0)
         self._render_cart_table()
         self._recalculate_totals()
@@ -994,6 +1193,7 @@ class PosView(QWidget):
         # Pastikan angka yang baru diketik di spinbox langsung terbaca sebelum validasi F8
         self.diskon_spin.interpretText()
         self.bayar_spin.interpretText()
+        self.dp_spin.interpretText()
         self._recalculate_totals()
 
         if not self._cart:
@@ -1027,7 +1227,7 @@ class PosView(QWidget):
             if cust is None:
                 QMessageBox.warning(self, "Validasi Bon", "Pilih pelanggan terlebih dahulu.")
                 return
-            bayar = round(float(self.bayar_spin.value()), 2)
+            bayar = round(float(self.dp_spin.value()), 2)
 
         grosir_map = {
             int(item["product_id"]): bool(item["is_grosir"]) for item in self._cart

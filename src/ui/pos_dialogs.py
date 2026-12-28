@@ -462,7 +462,7 @@ class PaymentDialog(QDialog):
         self.cancel_btn = QPushButton("Batal (Esc)")
         self.cancel_btn.clicked.connect(self.reject)
 
-        self.confirm_btn = QPushButton("Konfirmasi & Simpan Transaksi")
+        self.confirm_btn = QPushButton("Konfirmasi && Simpan Transaksi")
         self.confirm_btn.setObjectName("SuccessButton")
         self.confirm_btn.setMinimumHeight(42)
         self.confirm_btn.setMinimumWidth(230)
