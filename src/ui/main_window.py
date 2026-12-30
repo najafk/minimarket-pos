@@ -27,6 +27,7 @@ from src.ui.pos_view import PosView
 from src.ui.products_view import ProductsView
 from src.ui.reports_view import ReportsView
 from src.ui.settings_view import SettingsView
+from src.ui.shift_view import ShiftView
 from src.ui.stock_view import StockView
 from src.ui.styles import format_rupiah
 
@@ -58,6 +59,7 @@ class HomeView(QWidget):
         if self.is_admin:
             steps.append(("stock", "2. Stok / Restok", "Update Stok && HPP", False))
         steps.append(("pos", "Kasir (POS)", "Transaksi Cepat", True))
+        steps.append(("shift", "Shift Kasir", "Buka / Tutup Laci", False))
         steps.append(("debt", "Piutang / Bon", "Pelanggan && Cicilan", False))
         if self.is_admin:
             steps.append(("reports", "Laporan && Backup", "Omzet && Laba Kotor", False))
@@ -273,6 +275,9 @@ class MainWindow(QMainWindow):
         self.pos_view = PosView(self.current_user)
         self._register_page("pos", "Kasir (POS)", self.pos_view, ribbon_layout)
 
+        self.shift_view = ShiftView(self.current_user)
+        self._register_page("shift", "Shift Kasir", self.shift_view, ribbon_layout)
+
         self.products_view = ProductsView(self.current_user)
         self._register_page("products", "Master Barang", self.products_view, ribbon_layout)
 
@@ -365,10 +370,12 @@ class MainWindow(QMainWindow):
         self.pos_view.navigate_requested.connect(self.switch_page)
         self.pos_view.transaction_completed.connect(self._on_transaction_completed)
         self.pos_view.return_completed.connect(
-            lambda: self._mark_dirty("home", "products", "debt", "stock", "reports")
+            lambda: self._mark_dirty("home", "shift", "products", "debt", "stock", "reports")
         )
         self.pos_view.reprint_requested.connect(self._on_reprint_last_receipt)
         self.pos_view.open_drawer_requested.connect(self._on_open_cash_drawer)
+        self.shift_view.shift_changed.connect(lambda: self._mark_dirty("pos", "home"))
+        self.shift_view.print_shift_requested.connect(self._on_print_shift_report)
         self.debt_view.debt_changed.connect(self._on_debt_changed)
 
         self.products_view.products_changed.connect(
@@ -384,7 +391,7 @@ class MainWindow(QMainWindow):
                 self._on_reprint_specific_transaction
             )
             self.reports_view.transactions_changed.connect(
-                lambda: self._mark_dirty("home", "pos", "products", "debt", "stock")
+                lambda: self._mark_dirty("home", "pos", "shift", "products", "debt", "stock")
             )
 
         if self.settings_view is not None:
@@ -431,7 +438,19 @@ class MainWindow(QMainWindow):
             )
 
         # Tandai halaman non-aktif agar tidak me-reload 5 tabel sekaligus saat kasir sedang melayani
-        self._mark_dirty("home", "products", "debt", "stock", "reports")
+        self._mark_dirty("home", "shift", "products", "debt", "stock", "reports")
+
+    def _on_print_shift_report(self, shift_data: dict, report_type: str) -> None:
+        result = printer_service.print_shift_report(
+            shift_data=shift_data,
+            config=self.printer_config,
+            report_type=report_type,
+        )
+        if result["success"]:
+            self.status_bar.showMessage(result["message"], 6000)
+            QMessageBox.information(self, f"Cetak {report_type}", result["message"])
+        else:
+            QMessageBox.warning(self, f"Gagal Cetak {report_type}", result["message"])
 
     def _on_open_cash_drawer(self) -> None:
         result = printer_service.open_cash_drawer(
@@ -479,7 +498,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Gagal Cetak Ulang", result["message"])
 
     def _on_debt_changed(self) -> None:
-        self._mark_dirty("home", "pos", "reports")
+        self._mark_dirty("home", "pos", "shift", "reports")
 
     def _select_default_page(self) -> None:
         # Jika database masih kosong (install baru), tampilkan Beranda agar alur kerja awal jelas

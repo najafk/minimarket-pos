@@ -22,6 +22,8 @@ EXPECTED_TABLES = {
     "held_carts",
     "returns",
     "return_items",
+    "cashier_shifts",
+    "cash_drawer_movements",
 }
 
 

@@ -728,3 +728,258 @@ def reprint_last_receipt(
             output_dir if output_dir is not None else _LAST_RECEIPT["output_dir"]
         ),
     )
+
+
+def _fmt_signed_rp(amount: float) -> str:
+    val = round(float(amount))
+    sign = "-" if val < 0 else ("+" if val > 0 else "")
+    formatted = f"{abs(val):,}".replace(",", ".")
+    return f"{sign}Rp {formatted}"
+
+
+def _fmt_rp(amount: float) -> str:
+    val = round(float(amount))
+    prefix = "-Rp " if val < 0 else "Rp "
+    return f"{prefix}{abs(val):,}".replace(",", ".")
+
+
+def format_shift_report_text(
+    shift_data: dict,
+    store_info: Optional[dict] = None,
+    paper_width: int = 58,
+    report_type: Optional[str] = None,
+) -> str:
+    """Memformat ringkasan shift kasir (X-Report / Z-Report) ke teks struk thermal 58mm/80mm."""
+    if paper_width not in PAPER_CHAR_WIDTHS:
+        raise ValueError(
+            f"paper_width tidak didukung: {paper_width}. Gunakan 58 atau 80."
+        )
+
+    width = PAPER_CHAR_WIDTHS[paper_width]
+    info = {**DEFAULT_STORE_INFO, **(store_info or {})}
+    is_closed = str(shift_data.get("status", "open")) == "closed"
+    title = report_type or (
+        "Z-REPORT (TUTUP SHIFT)" if is_closed else "X-REPORT (SHIFT AKTIF)"
+    )
+
+    sep_double = "=" * width
+    sep_single = "-" * width
+    lines: list[str] = []
+
+    lines.extend(_center_wrapped(str(info.get("nama", "MINIMARKET")).upper(), width))
+    lines.extend(_center_wrapped(title, width))
+    lines.append(sep_double)
+
+    lines.append(_lr_line("Shift:", str(shift_data.get("kode_shift") or "-"), width))
+    lines.append(_lr_line("Kasir:", str(shift_data.get("kasir_nama") or "-"), width))
+    lines.append(_lr_line("Buka:", str(shift_data.get("opened_at") or "-"), width))
+    lines.append(
+        _lr_line(
+            "Tutup:",
+            str(shift_data.get("closed_at") or "(Masih Aktif)"),
+            width,
+        )
+    )
+    lines.append(sep_single)
+
+    lines.append("RINGKASAN PENJUALAN")
+    lines.append(
+        _lr_line("Nota Valid:", f"{int(shift_data.get('jumlah_transaksi', 0))} nota", width)
+    )
+    if int(shift_data.get("jumlah_void", 0)) > 0:
+        lines.append(
+            _lr_line("Nota Void:", f"{int(shift_data['jumlah_void'])} nota", width)
+        )
+    if "total_omzet_bersih" in shift_data:
+        lines.append(
+            _lr_line("Omzet Bersih:", _fmt_rp(shift_data["total_omzet_bersih"]), width)
+        )
+    lines.append(
+        _lr_line("Tunai (+DP):", _fmt_rp(shift_data.get("total_tunai_sistem", 0.0)), width)
+    )
+    lines.append(
+        _lr_line("QRIS:", _fmt_rp(shift_data.get("total_qris_sistem", 0.0)), width)
+    )
+    lines.append(
+        _lr_line("Bon/Piutang:", _fmt_rp(shift_data.get("total_bon_sistem", 0.0)), width)
+    )
+    lines.append(
+        _lr_line(
+            "Bayar Bon:",
+            _fmt_rp(shift_data.get("total_bayar_bon_tunai", 0.0)),
+            width,
+        )
+    )
+    lines.append(sep_single)
+
+    lines.append("ARUS KAS LACI TUNAI")
+    lines.append(
+        _lr_line("Modal Awal:", _fmt_rp(shift_data.get("modal_awal", 0.0)), width)
+    )
+    lines.append(
+        _lr_line("Kas Masuk:", _fmt_rp(shift_data.get("total_kas_masuk", 0.0)), width)
+    )
+    lines.append(
+        _lr_line(
+            "Kas Keluar/Str:",
+            f"-{_fmt_rp(shift_data.get('total_kas_keluar', 0.0))}",
+            width,
+        )
+    )
+    lines.append(
+        _lr_line(
+            "Refund Tunai:",
+            f"-{_fmt_rp(shift_data.get('total_refund_tunai', 0.0))}",
+            width,
+        )
+    )
+    lines.append(sep_double)
+
+    ekspektasi = float(shift_data.get("ekspektasi_tunai", 0.0))
+    lines.append(_lr_line("EKSPEKTASI:", _fmt_rp(ekspektasi), width))
+
+    if is_closed and shift_data.get("uang_fisik_akhir") is not None:
+        fisik = float(shift_data["uang_fisik_akhir"])
+        selisih = float(shift_data.get("selisih", round(fisik - ekspektasi, 2)))
+        status_sel = "KLOP" if selisih == 0 else ("LEBIH" if selisih > 0 else "KURANG")
+        lines.append(_lr_line("UANG FISIK:", _fmt_rp(fisik), width))
+        lines.append(
+            _lr_line(f"SELISIH ({status_sel}):", _fmt_signed_rp(selisih), width)
+        )
+
+    if shift_data.get("catatan"):
+        lines.append(sep_single)
+        lines.extend(textwrap.wrap(f"Catatan: {shift_data['catatan']}", width=width))
+
+    lines.append(sep_double)
+    lines.extend(_center_wrapped("Paraf Kasir       Paraf Admin", width))
+    lines.append("")
+    lines.append("")
+    lines.extend(_center_wrapped("(__________)     (__________)", width))
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def print_shift_report(
+    shift_data: dict,
+    config: Optional[dict] = None,
+    report_type: Optional[str] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+) -> dict:
+    """Mencetak laporan shift kasir (X-Report / Z-Report) sesuai pengaturan printer aktif."""
+    cfg = config or {}
+    mode = str(cfg.get("mode", "simulate"))
+    paper_width = int(cfg.get("paper_width", 58))
+    store_info = cfg.get("store_info")
+    windows_printer_name = cfg.get("windows_printer_name") or None
+    usb_vendor_id = cfg.get("usb_vendor_id")
+    usb_product_id = cfg.get("usb_product_id")
+
+    text = format_shift_report_text(
+        shift_data=shift_data,
+        store_info=store_info,
+        paper_width=paper_width,
+        report_type=report_type,
+    )
+    kode = str(shift_data.get("kode_shift") or "SHIFT").replace("/", "_")
+    tag = "Z" if str(shift_data.get("status")) == "closed" else "X"
+
+    if mode == "simulate":
+        target_dir = (
+            Path(output_dir) if output_dir is not None else (database.DATA_DIR / "receipts")
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        file_path = target_dir / f"{kode}_{tag}Report.txt"
+        file_path.write_text(text, encoding="utf-8")
+        return {
+            "success": True,
+            "mode": "simulate",
+            "file_path": str(file_path),
+            "text": text,
+            "message": f"Laporan {tag}-Report disimpan ke {file_path}",
+        }
+
+    if mode == "windows":
+        if not windows_printer_name:
+            return {
+                "success": False,
+                "mode": "windows",
+                "file_path": None,
+                "text": text,
+                "message": "Nama Printer Windows belum dipilih di menu Pengaturan.",
+            }
+        try:
+            raw_payload = (
+                ESCPOS_INIT
+                + text.encode("ascii", errors="replace")
+                + b"\n\n\n"
+                + ESCPOS_CUT_PARTIAL
+            )
+            _send_raw_windows_printer(
+                windows_printer_name,
+                raw_payload,
+                doc_name=f"Shift {kode} {tag}-Report",
+            )
+            return {
+                "success": True,
+                "mode": "windows",
+                "file_path": None,
+                "text": text,
+                "message": f"Laporan {tag}-Report berhasil dicetak ke '{windows_printer_name}'.",
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "mode": "windows",
+                "file_path": None,
+                "text": text,
+                "message": f"Gagal mencetak {tag}-Report: {exc}",
+            }
+
+    # Mode USB
+    if usb_vendor_id is None or usb_product_id is None:
+        return {
+            "success": False,
+            "mode": "usb",
+            "file_path": None,
+            "text": text,
+            "message": "USB Vendor ID dan Product ID printer belum dikonfigurasi.",
+        }
+    try:
+        from escpos.printer import Usb  # type: ignore[import-not-found]
+    except ImportError:
+        return {
+            "success": False,
+            "mode": "usb",
+            "file_path": None,
+            "text": text,
+            "message": "Library python-escpos belum terpasang.",
+        }
+
+    printer = None
+    try:
+        printer = Usb(usb_vendor_id, usb_product_id)
+        printer.text(text)
+        printer.cut()
+        return {
+            "success": True,
+            "mode": "usb",
+            "file_path": None,
+            "text": text,
+            "message": f"Laporan {tag}-Report berhasil dicetak ke printer thermal USB.",
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "mode": "usb",
+            "file_path": None,
+            "text": text,
+            "message": f"Gagal mencetak {tag}-Report ke printer USB: {exc}",
+        }
+    finally:
+        if printer is not None and hasattr(printer, "close"):
+            try:
+                printer.close()
+            except Exception:
+                pass
+

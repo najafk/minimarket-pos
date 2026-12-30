@@ -20,7 +20,7 @@ PBKDF2_ALGORITHM: str = "sha256"
 PBKDF2_ITERATIONS: int = 100_000
 SALT_LENGTH: int = 16
 HASH_SCHEME: str = "pbkdf2_sha256"
-SCHEMA_VERSION: int = 2
+SCHEMA_VERSION: int = 3
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -170,6 +170,46 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         subtotal REAL NOT NULL
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS cashier_shifts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kode_shift TEXT UNIQUE NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        opened_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        closed_at TEXT,
+        start_trx_id INTEGER NOT NULL DEFAULT 0,
+        end_trx_id INTEGER,
+        start_debt_payment_id INTEGER NOT NULL DEFAULT 0,
+        end_debt_payment_id INTEGER,
+        start_return_id INTEGER NOT NULL DEFAULT 0,
+        end_return_id INTEGER,
+        modal_awal REAL NOT NULL DEFAULT 0,
+        total_tunai_sistem REAL NOT NULL DEFAULT 0,
+        total_qris_sistem REAL NOT NULL DEFAULT 0,
+        total_bon_sistem REAL NOT NULL DEFAULT 0,
+        total_bayar_bon_tunai REAL NOT NULL DEFAULT 0,
+        total_refund_tunai REAL NOT NULL DEFAULT 0,
+        total_kas_masuk REAL NOT NULL DEFAULT 0,
+        total_kas_keluar REAL NOT NULL DEFAULT 0,
+        ekspektasi_tunai REAL NOT NULL DEFAULT 0,
+        uang_fisik_akhir REAL,
+        selisih REAL,
+        jumlah_transaksi INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+        catatan TEXT
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cash_drawer_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shift_id INTEGER NOT NULL REFERENCES cashier_shifts(id) ON DELETE CASCADE,
+        tipe TEXT NOT NULL CHECK(tipe IN ('masuk', 'keluar', 'setor')),
+        jumlah REAL NOT NULL,
+        keterangan TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
     "CREATE INDEX IF NOT EXISTS idx_products_nama ON products(nama);",
     "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);",
     "CREATE INDEX IF NOT EXISTS idx_products_active_nama ON products(is_active, nama);",
@@ -187,6 +227,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_returns_created_at ON returns(created_at DESC);",
     "CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items(return_id);",
     "CREATE INDEX IF NOT EXISTS idx_return_items_trx_item_id ON return_items(transaction_item_id);",
+    "CREATE INDEX IF NOT EXISTS idx_cashier_shifts_status ON cashier_shifts(status, opened_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_cash_drawer_movements_shift_id ON cash_drawer_movements(shift_id);",
 )
 
 

@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from src import database
-from src.models import customer_repo, hold_repo, product_repo, transaction_repo
+from src.models import customer_repo, hold_repo, product_repo, shift_repo, transaction_repo
 from src.services import sound_service
 from src.services.pricing_service import calculate_item_price
 from src.ui.pos_dialogs import HeldCartsDialog, QuantityDialog, SearchProductDialog
@@ -128,12 +128,20 @@ class PosView(QWidget):
         self.customer_combo = QComboBox()
         self.customer_combo.currentIndexChanged.connect(self._recalculate_totals)
 
+        self.shift_status_btn = QPushButton("Shift: Belum Dibuka")
+        self.shift_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shift_status_btn.setToolTip("Klik untuk membuka / menutup Shift Kasir")
+        self.shift_status_btn.clicked.connect(
+            lambda: self.navigate_requested.emit("shift")
+        )
+
         info_layout.addWidget(lbl_faktur, 0, 0)
         info_layout.addWidget(self.faktur_input, 0, 1)
         info_layout.addWidget(lbl_kasir, 0, 2)
         info_layout.addWidget(self.kasir_input, 0, 3)
+        info_layout.addWidget(self.shift_status_btn, 0, 4)
         info_layout.addWidget(lbl_plg, 1, 0)
-        info_layout.addWidget(self.customer_combo, 1, 1, 1, 3)
+        info_layout.addWidget(self.customer_combo, 1, 1, 1, 4)
         info_layout.setColumnStretch(1, 3)
         info_layout.setColumnStretch(3, 2)
         left_col.addWidget(info_card)
@@ -750,12 +758,30 @@ class PosView(QWidget):
             self._add_product_to_cart(fresh)
         QTimer.singleShot(0, self.focus_barcode_input)
 
+    def _update_shift_badge(self) -> None:
+        active = shift_repo.get_active_shift()
+        if active is not None:
+            self.shift_status_btn.setText(f"Shift: {active['kode_shift']}")
+            self.shift_status_btn.setStyleSheet(
+                f"background-color: {COLOR_STOCK_OK_BG}; color: {COLOR_STOCK_OK_FG}; "
+                "border: 1px solid #86EFAC; border-radius: 4px; padding: 3px 8px; "
+                "font-size: 11px; font-weight: 800;"
+            )
+        else:
+            self.shift_status_btn.setText("Shift: Belum Buka")
+            self.shift_status_btn.setStyleSheet(
+                f"background-color: {COLOR_STOCK_LOW_BG}; color: {COLOR_STOCK_LOW_FG}; "
+                "border: 1px solid #FCD34D; border-radius: 4px; padding: 3px 8px; "
+                "font-size: 11px; font-weight: 700;"
+            )
+
     def refresh_data(self) -> None:
-        """Menyegarkan nomor faktur, daftar pelanggan, tombol cepat barang, badge hold, & keranjang."""
+        """Menyegarkan nomor faktur, daftar pelanggan, tombol cepat barang, badge hold & shift, & keranjang."""
         self.faktur_input.setText(self._preview_next_faktur())
         self._load_customers_combo()
         self._rebuild_quick_products_grid()
         self._update_hold_badge()
+        self._update_shift_badge()
 
         if self._cart:
             with closing(database.get_connection()) as conn:

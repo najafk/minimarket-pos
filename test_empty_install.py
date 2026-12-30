@@ -524,6 +524,69 @@ def run_tests() -> None:
         void_dlg.close()
         print("[PASS] 11. Hold/Recall Nota (F4/F5), Retur Sebagian, Void Nota (stok & utang akurat), & Laporan v1.5.1 lulus")
 
+        # 12. Uji v1.5.2: Shift Kasir (Buka Shift, Kas Masuk/Keluar/Setor, Transaksi, Tutup Laci, & X/Z Report)
+        from src.models import shift_repo
+
+        win.switch_page("shift")
+        assert win.shift_view.shift_stack.currentIndex() == 0, "Awalnya belum ada shift aktif"
+
+        # Buka shift dengan modal awal Rp 200.000
+        opened_sh = shift_repo.open_shift(
+            user_id=wizard.created_user["id"],
+            modal_awal=200_000.0,
+            catatan="Shift Pagi",
+        )
+        assert opened_sh["status"] == "open"
+        assert opened_sh["ekspektasi_tunai"] == 200_000.0
+
+        # Catat kas masuk (+25.000), kas keluar (-15.000), setor (-50.000)
+        shift_repo.add_cash_movement(opened_sh["id"], "masuk", 25_000.0, "Tambah uang receh", wizard.created_user["id"])
+        shift_repo.add_cash_movement(opened_sh["id"], "keluar", 15_000.0, "Beli kantong plastik", wizard.created_user["id"])
+        shift_repo.add_cash_movement(opened_sh["id"], "setor", 50_000.0, "Setor ke brankas pemilik", wizard.created_user["id"])
+
+        # Transaksi tunai (+10.000) & QRIS (+6.000) di dalam shift
+        transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kopi_now["id"], "qty": 5.0}],
+            metode_bayar="tunai",
+            bayar=10_000.0,
+        )
+        transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kopi_now["id"], "qty": 3.0}],
+            metode_bayar="qris",
+            bayar=6_000.0,
+        )
+
+        # Ekspektasi laci: 200.000 (modal) + 10.000 (tunai) + 25.000 (masuk) - 15.000 (keluar) - 50.000 (setor) = 170.000
+        live_sh = shift_repo.calculate_shift_summary(opened_sh["id"])
+        assert live_sh["total_tunai_sistem"] == 10_000.0
+        assert live_sh["total_qris_sistem"] == 6_000.0
+        assert live_sh["ekspektasi_tunai"] == 170_000.0
+
+        # Refresh ShiftView & PosView badge
+        win.shift_view.refresh_data()
+        assert win.shift_view.shift_stack.currentIndex() == 1
+        win.pos_view._update_shift_badge()
+        assert opened_sh["kode_shift"] in win.pos_view.shift_status_btn.text()
+
+        # Cetak X-Report (simulasi)
+        x_res = printer_service.print_shift_report(live_sh, config=saved_cfg, report_type="X-REPORT (SHIFT AKTIF)")
+        assert x_res["success"] is True and Path(x_res["file_path"]).exists()
+
+        # Tutup shift dengan uang fisik Rp 168.000 -> selisih -2.000 (KURANG)
+        closed_sh = shift_repo.close_shift(opened_sh["id"], uang_fisik_akhir=168_000.0, catatan="Tutup shift pagi")
+        assert closed_sh["status"] == "closed"
+        assert closed_sh["selisih"] == -2_000.0
+
+        z_res = printer_service.print_shift_report(closed_sh, config=saved_cfg, report_type="Z-REPORT (TUTUP SHIFT)")
+        assert z_res["success"] is True and "SELISIH (KURANG)" in Path(z_res["file_path"]).read_text(encoding="utf-8")
+
+        win.shift_view.refresh_data()
+        assert win.shift_view.shift_stack.currentIndex() == 0
+        assert win.shift_view.history_table.rowCount() == 1
+        print("[PASS] 12. Shift Kasir (Buka, Kas Masuk/Keluar/Setor, Rekonsiliasi Laci, Tutup, & X/Z Report v1.5.2) lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -533,7 +596,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 11 PENGUJIAN (TERMASUK HOLD, RETUR, VOID v1.5.1 & STRESS TEST 10.000 BARANG) LULUS 100%!")
+    print("\nSEMUA 12 PENGUJIAN (TERMASUK SHIFT KASIR v1.5.2, HOLD/RETUR/VOID v1.5.1, & STRESS 10.000 BARANG) LULUS 100%!")
 
 
 if __name__ == "__main__":
