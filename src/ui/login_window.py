@@ -1,6 +1,7 @@
 """Jendela Login aplikasi Kasir & Inventaris Minimarket (PySide6)."""
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import user_repo
+from src.ui.styles import get_asset_path
 
 
 class LoginWindow(QWidget):
@@ -28,7 +30,7 @@ class LoginWindow(QWidget):
         super().__init__(parent)
         self._store_name = store_name.strip() or "MINIMARKET POS"
         self.setWindowTitle(f"Login - {self._store_name}")
-        self.setMinimumSize(460, 420)
+        self.setMinimumSize(460, 500)
         self._build_ui()
 
     def set_store_name(self, store_name: str) -> None:
@@ -39,7 +41,7 @@ class LoginWindow(QWidget):
 
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(32, 32, 32, 32)
+        outer_layout.setContentsMargins(32, 24, 32, 24)
         outer_layout.addStretch(1)
 
         card_row = QHBoxLayout()
@@ -47,18 +49,32 @@ class LoginWindow(QWidget):
 
         card = QFrame()
         card.setObjectName("LoginCard")
-        card.setFixedWidth(380)
+        card.setFixedWidth(390)
 
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(28, 28, 28, 28)
-        card_layout.setSpacing(12)
+        card_layout.setContentsMargins(28, 24, 28, 24)
+        card_layout.setSpacing(10)
+
+        logo_path = get_asset_path("app_logo.png")
+        if logo_path.exists():
+            logo_label = QLabel()
+            logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            logo_label.setStyleSheet("background: transparent;")
+            pix = QPixmap(str(logo_path)).scaled(
+                104,
+                104,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            logo_label.setPixmap(pix)
+            card_layout.addWidget(logo_label)
 
         self.title_label = QLabel(self._store_name.upper())
         self.title_label.setObjectName("PageTitle")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setWordWrap(True)
 
-        subtitle_label = QLabel("Sistem Kasir & Inventaris Desktop (Offline)")
+        subtitle_label = QLabel("KasirKita — Sistem Kasir & Inventaris Desktop (Offline)")
         subtitle_label.setObjectName("MutedLabel")
         subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 

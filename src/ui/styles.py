@@ -1,6 +1,26 @@
 """Sistem Tema Modern v1.6.0 (Clean Retail, Dark POS, Classic Retail Pro) & helper format."""
 
+from pathlib import Path
+import sys
 from typing import Union
+
+
+def get_asset_path(filename: str) -> Path:
+    """Mengembalikan path absolut file aset di `assets/` (mendukung mode source & PyInstaller .exe)."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "_internal" / "assets" / filename)
+        candidates.append(exe_dir / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent.parent / "assets" / filename)
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[-1]
+
 
 # Warna indikator status (digunakan pada pewarnaan sel tabel & badge)
 COLOR_STOCK_OUT_BG = "#FEE2E2"

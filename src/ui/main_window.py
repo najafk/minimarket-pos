@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -47,7 +47,7 @@ from src.ui.reports_view import ReportsView
 from src.ui.settings_view import SettingsView
 from src.ui.shift_view import ShiftView
 from src.ui.stock_view import StockView
-from src.ui.styles import format_rupiah, get_theme_stylesheet
+from src.ui.styles import format_rupiah, get_asset_path, get_theme_stylesheet
 from src.ui.toast import ToastNotification
 
 _THEME_ORDER = ("clean_retail", "dark_pos", "classic_pro")
@@ -325,9 +325,23 @@ class MainWindow(QMainWindow):
         title_layout.setContentsMargins(14, 6, 14, 6)
         title_layout.setSpacing(8)
 
+        icon_path = get_asset_path("app_icon.png")
+        if icon_path.exists():
+            brand_icon = QLabel()
+            brand_icon.setStyleSheet("background: transparent;")
+            brand_icon.setPixmap(
+                QPixmap(str(icon_path)).scaled(
+                    26,
+                    26,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            title_layout.addWidget(brand_icon)
+
         self.brand_title = QLabel("MINIMARKET POS PRO")
         self.brand_title.setObjectName("AppBrandTitle")
-        brand_sub = QLabel("|  v1.6.0 Offline POS")
+        brand_sub = QLabel("|  KasirKita v1.6.1 Offline POS")
         brand_sub.setObjectName("AppBrandSubtitle")
 
         # Tombol Cepat Top Bar (Ctrl+K, Tema, Touch Mode, Layar Pembeli)
@@ -579,7 +593,7 @@ class MainWindow(QMainWindow):
         store_nama = str(
             (self.printer_config.get("store_info") or {}).get("nama") or "MINIMARKET POS"
         )
-        self.setWindowTitle(f"{store_nama} — Kasir Minimarket v1.6.0")
+        self.setWindowTitle(f"{store_nama} — KasirKita v1.6.1")
         self.brand_title.setText(store_nama.upper())
         self.pos_view.qris_sound_cb.setChecked(
             bool(self.printer_config.get("qris_sound_enabled", True))

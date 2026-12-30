@@ -21,6 +21,7 @@ if not getattr(sys, "frozen", False):
         sys.path.insert(0, str(_ROOT_DIR))
 
 from PySide6.QtCore import QThread
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from src import database
@@ -28,7 +29,7 @@ from src.services import config_service
 from src.ui.login_window import LoginWindow
 from src.ui.main_window import MainWindow
 from src.ui.setup_dialog import SetupWizardDialog
-from src.ui.styles import get_theme_stylesheet
+from src.ui.styles import get_asset_path, get_theme_stylesheet
 
 _CRASH_LOG_FH = None
 
@@ -185,12 +186,33 @@ class AppController:
         self.login_window.show()
 
 
+def _set_windows_app_id() -> None:
+    """Mengatur AppUserModelID Windows agar ikon Taskbar selalu memakai logo KasirKita."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "KasirKita.MinimarketPOS.Desktop"
+            )
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _set_windows_app_id()
     _configure_runtime_paths()
     database.init_db()
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Kasir Minimarket")
+    app.setApplicationName("KasirKita - Kasir Minimarket")
+    icon_ico = get_asset_path("app_icon.ico")
+    icon_png = get_asset_path("app_icon.png")
+    if icon_ico.exists():
+        app.setWindowIcon(QIcon(str(icon_ico)))
+    elif icon_png.exists():
+        app.setWindowIcon(QIcon(str(icon_png)))
+
     runtime_config = config_service.load_config()
     app.setStyleSheet(get_theme_stylesheet(str(runtime_config.get("theme", "clean_retail"))))
     _install_exception_hook()

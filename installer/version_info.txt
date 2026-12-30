@@ -1,0 +1,34 @@
+# UTF-8
+# Windows Version Information Resource for KasirKita (PyInstaller --version-file)
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 6, 1, 0),
+    prodvers=(1, 6, 1, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'KasirKita POS'),
+            StringStruct('FileDescription', 'KasirKita - Aplikasi Kasir & Inventaris Minimarket Offline'),
+            StringStruct('FileVersion', '1.6.1.0'),
+            StringStruct('InternalName', 'KasirMinimarket'),
+            StringStruct('LegalCopyright', 'Copyright (c) 2026 KasirKita POS'),
+            StringStruct('OriginalFilename', 'KasirMinimarket.exe'),
+            StringStruct('ProductName', 'KasirKita Point of Sale'),
+            StringStruct('ProductVersion', '1.6.1.0'),
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
