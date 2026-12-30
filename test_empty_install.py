@@ -687,6 +687,77 @@ def run_tests() -> None:
         win.pos_view._reset_cart()
         print("[PASS] 13. Multi-Satuan (Pcs/Pack/Dus, Scan Barcode Dus, Hold/Recall, Struk, Laba, & Restok HPP v1.5.3) lulus")
 
+        # 14. Uji v1.5.4: Generator Barcode EAN-13 / Code128 & Cetak Label Harga Rak (PDF 300 DPI)
+        from src.services import barcode_service, label_render_service
+        from src.ui.label_print_dialog import LabelPrintDialog
+
+        # A. Validasi checksum EAN-13 (standar GS1) & encoder vektor EAN-13 (95 modul) + Code128-B
+        assert barcode_service.compute_ean13_check_digit("899600160026") == "9"
+        assert barcode_service.is_valid_ean13("8996001600269") is True
+        assert barcode_service.is_valid_ean13("8996001600260") is False
+
+        fmt_ean, bits_ean = barcode_service.encode_barcode_bars("8996001600269")
+        assert fmt_ean == "EAN13" and len(bits_ean) == 95
+        assert bits_ean.startswith("101") and bits_ean.endswith("101")
+
+        fmt_128, bits_128 = barcode_service.encode_barcode_bars("MIE-DUS-01")
+        assert fmt_128 == "CODE128"
+        # Start(11) + 10 chars(110) + Checksum(11) + Stop(13) = 145 modul
+        assert len(bits_128) == (len("MIE-DUS-01") + 2) * 11 + 13
+
+        # B. Auto-generate barcode unik untuk barang warung tanpa barcode pabrik
+        kerupuk = product_repo.create_product(
+            nama="Kerupuk Kampung Lokal",
+            barcode=None,
+            satuan="bks",
+            harga_beli=1500.0,
+            harga_jual=2500.0,
+            stok=30.0,
+        )
+        assert kerupuk["barcode"] is None
+        gen_res = barcode_service.generate_missing_barcodes(product_ids=[kerupuk["id"]])
+        assert gen_res["updated_count"] == 1
+        kerupuk_updated = product_repo.get_product(kerupuk["id"])
+        assert kerupuk_updated is not None and barcode_service.is_valid_ean13(kerupuk_updated["barcode"])
+        assert kerupuk_updated["barcode"].startswith("200")
+        assert product_repo.get_by_barcode(kerupuk_updated["barcode"])["id"] == kerupuk["id"]
+
+        # C. LabelPrintDialog: antrean multi-barang + multi-satuan, pratinjau Pixmap, & ekspor PDF A4 + Roll 58mm
+        lbl_dlg = LabelPrintDialog(initial_products=[mie_multi, kerupuk_updated], is_admin=True)
+        assert len(lbl_dlg._queue) == 2
+        assert lbl_dlg.preview_img_label.pixmap() is not None and not lbl_dlg.preview_img_label.pixmap().isNull()
+
+        # Tambahkan juga label versi satuan 'dus' untuk mie_multi (13 salinan + 12 salinan = 25 label -> 2 halaman A4 3x8)
+        lbl_dlg.add_product_to_queue(mie_multi, copies=13, unit_id=dus_unit_id)
+        lbl_dlg._queue[0]["copies"] = 12
+        expanded_a4 = label_render_service.expand_label_queue(lbl_dlg._queue)
+        assert len(expanded_a4) == 26
+
+        pdf_a4_path = TEST_DIR / "label_rak_a4.pdf"
+        res_a4 = label_render_service.export_labels_to_pdf(
+            expanded_items=expanded_a4,
+            output_path=pdf_a4_path,
+            preset_key="a4_3x8",
+            options=lbl_dlg._current_options(),
+        )
+        assert res_a4["total_labels"] == 26 and res_a4["total_pages"] == 2
+        assert pdf_a4_path.exists() and pdf_a4_path.read_bytes().startswith(b"%PDF-")
+        assert pdf_a4_path.stat().st_size > 3000
+
+        # Ekspor mode Thermal Roll 58mm (Mode Hemat Tinta B&W)
+        pdf_roll_path = TEST_DIR / "label_roll_58.pdf"
+        res_roll = label_render_service.export_labels_to_pdf(
+            expanded_items=expanded_a4[:3],
+            output_path=pdf_roll_path,
+            preset_key="roll_58",
+            options={**lbl_dlg._current_options(), "bw_mode": True},
+        )
+        assert res_roll["total_labels"] == 3 and res_roll["total_pages"] == 3
+        assert pdf_roll_path.exists() and pdf_roll_path.read_bytes().startswith(b"%PDF-")
+
+        lbl_dlg.close()
+        print("[PASS] 14. Generator Barcode EAN-13/Code128 & Cetak Label Harga Rak PDF A4/58mm (v1.5.4) lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -696,7 +767,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 13 PENGUJIAN (TERMASUK MULTI-SATUAN v1.5.3, SHIFT v1.5.2, HOLD/RETUR/VOID v1.5.1, & STRESS 10K) LULUS 100%!")
+    print("\nSEMUA 14 PENGUJIAN (TERMASUK LABEL BARCODE v1.5.4, MULTI-SATUAN v1.5.3, SHIFT v1.5.2, & STRESS 10K) LULUS 100%!")
 
 
 if __name__ == "__main__":

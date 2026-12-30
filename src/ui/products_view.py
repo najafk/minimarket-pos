@@ -32,7 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import product_repo
-from src.services import excel_import_service
+from src.services import barcode_service, excel_import_service
+from src.ui.label_print_dialog import LabelPrintDialog
 from src.ui.styles import (
     COLOR_INACTIVE_BG,
     COLOR_INACTIVE_FG,
@@ -88,8 +89,18 @@ class ProductDialog(QDialog):
         form = QFormLayout(info_group)
         form.setSpacing(8)
 
+        barcode_row = QHBoxLayout()
         self.barcode_input = QLineEdit()
-        self.barcode_input.setPlaceholderText("Scan atau ketik barcode / SKU (opsional)")
+        self.barcode_input.setPlaceholderText("Scan / ketik barcode, atau klik Generate EAN-13")
+        self.gen_barcode_btn = QPushButton("Generate EAN-13")
+        self.gen_barcode_btn.setAutoDefault(False)
+        self.gen_barcode_btn.setFixedWidth(122)
+        self.gen_barcode_btn.setToolTip(
+            "Buat barcode internal unik standar EAN-13 (prefiks 200) untuk barang tanpa barcode pabrik."
+        )
+        self.gen_barcode_btn.clicked.connect(self._handle_generate_barcode)
+        barcode_row.addWidget(self.barcode_input, 1)
+        barcode_row.addWidget(self.gen_barcode_btn)
 
         self.nama_input = QLineEdit()
         self.nama_input.setPlaceholderText("Contoh: Mie Instan Goreng / Beras Premium Curah")
@@ -137,7 +148,7 @@ class ProductDialog(QDialog):
         self.is_active_checkbox = QCheckBox("Produk aktif (tampil di layar kasir POS)")
         self.is_active_checkbox.setChecked(True)
 
-        form.addRow("Barcode / SKU:", self.barcode_input)
+        form.addRow("Barcode / SKU:", barcode_row)
         form.addRow("Nama Produk *:", self.nama_input)
         form.addRow("Kategori:", cat_row)
         form.addRow("Satuan Dasar *:", self.satuan_combo)
@@ -222,11 +233,18 @@ class ProductDialog(QDialog):
         self.add_unit_btn = QPushButton("+ Tambah Satuan")
         self.add_unit_btn.setAutoDefault(False)
         self.add_unit_btn.clicked.connect(lambda: self._add_unit_row())
+        self.gen_unit_barcode_btn = QPushButton("Auto-Barcode Satuan")
+        self.gen_unit_barcode_btn.setAutoDefault(False)
+        self.gen_unit_barcode_btn.setToolTip(
+            "Otomatis buat barcode EAN-13 untuk baris multi-satuan yang barcodenya masih kosong."
+        )
+        self.gen_unit_barcode_btn.clicked.connect(self._handle_generate_unit_barcodes)
         self.remove_unit_btn = QPushButton("Hapus Satuan Terpilih")
         self.remove_unit_btn.setAutoDefault(False)
         self.remove_unit_btn.setObjectName("DangerButton")
         self.remove_unit_btn.clicked.connect(self._remove_selected_unit)
         unit_actions.addWidget(self.add_unit_btn)
+        unit_actions.addWidget(self.gen_unit_barcode_btn)
         unit_actions.addWidget(self.remove_unit_btn)
         unit_actions.addStretch(1)
         unit_layout.addLayout(unit_actions)
@@ -424,6 +442,60 @@ class ProductDialog(QDialog):
         row = self.units_table.currentRow()
         if row >= 0:
             self.units_table.removeRow(row)
+
+    def _collect_form_barcodes(self) -> set[str]:
+        codes: set[str] = set()
+        main_bc = self.barcode_input.text().strip()
+        if main_bc:
+            codes.add(main_bc)
+        for row in range(self.units_table.rowCount()):
+            bc_widget = self.units_table.cellWidget(row, 2)
+            if isinstance(bc_widget, QLineEdit) and bc_widget.text().strip():
+                codes.add(bc_widget.text().strip())
+        return codes
+
+    def _handle_generate_barcode(self) -> None:
+        current = self.barcode_input.text().strip()
+        if current:
+            reply = QMessageBox.question(
+                self,
+                "Ganti Barcode Saat Ini?",
+                f"Kolom barcode sudah berisi '{current}'.\n"
+                "Ganti dengan barcode EAN-13 internal baru?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        existing = self._collect_form_barcodes()
+        new_code = barcode_service.generate_unique_ean13(existing_codes=existing)
+        self.barcode_input.setText(new_code)
+        self.barcode_input.setFocus()
+        self.barcode_input.selectAll()
+
+    def _handle_generate_unit_barcodes(self) -> None:
+        if self.units_table.rowCount() == 0:
+            QMessageBox.information(
+                self,
+                "Belum Ada Multi-Satuan",
+                "Tambahkan baris multi-satuan terlebih dahulu dengan klik '+ Tambah Satuan'.",
+            )
+            return
+        existing = self._collect_form_barcodes()
+        filled = 0
+        for row in range(self.units_table.rowCount()):
+            bc_widget = self.units_table.cellWidget(row, 2)
+            if isinstance(bc_widget, QLineEdit) and not bc_widget.text().strip():
+                code = barcode_service.generate_unique_ean13(existing_codes=existing)
+                existing.add(code)
+                bc_widget.setText(code)
+                filled += 1
+        if filled == 0:
+            QMessageBox.information(
+                self,
+                "Semua Satuan Sudah Terisi",
+                "Seluruh baris multi-satuan sudah memiliki barcode.",
+            )
 
     def _populate_fields(self) -> None:
         assert self.product is not None
@@ -1131,6 +1203,13 @@ class ProductsView(QWidget):
         self.import_excel_btn.setObjectName("SuccessButton")
         self.import_excel_btn.clicked.connect(self._open_import_dialog)
 
+        self.print_labels_btn = QPushButton("Cetak Label && Barcode")
+        self.print_labels_btn.setObjectName("WarningButton")
+        self.print_labels_btn.setToolTip(
+            "Buat & cetak label harga rak (Price Tag) + barcode EAN-13/Code128 ke PDF A4 atau printer."
+        )
+        self.print_labels_btn.clicked.connect(self._open_label_print_dialog)
+
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.refresh_data)
 
@@ -1139,6 +1218,7 @@ class ProductsView(QWidget):
             header_row.addWidget(self.edit_btn)
             header_row.addWidget(self.delete_btn)
             header_row.addWidget(self.import_excel_btn)
+        header_row.addWidget(self.print_labels_btn)
         header_row.addWidget(self.refresh_btn)
         layout.addLayout(header_row)
 
@@ -1552,6 +1632,19 @@ class ProductsView(QWidget):
         dialog = ImportExcelDialog(current_user=self.current_user, parent=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._current_page = 1
+            self.refresh_data()
+            self.products_changed.emit()
+
+    def _open_label_print_dialog(self) -> None:
+        selected = self._get_selected_product()
+        initial = [selected] if selected is not None else []
+        dialog = LabelPrintDialog(
+            initial_products=initial,
+            is_admin=self.is_admin,
+            parent=self,
+        )
+        dialog.exec()
+        if dialog.barcodes_generated:
             self.refresh_data()
             self.products_changed.emit()
 
