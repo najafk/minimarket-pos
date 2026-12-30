@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -28,8 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.models import user_repo
-from src.services import config_service, printer_service
+from src.models import audit_repo, user_repo
+from src.services import backup_service, config_service, printer_service
+from src.ui.widgets import FlexDoubleSpinBox
 
 
 class AddUserDialog(QDialog):
@@ -320,6 +323,94 @@ class SettingsView(QWidget):
         d_form.addRow("Pemicu Buka Laci:", self.drawer_trigger_combo)
         d_form.addRow("Suara QRIS:", self.qris_sound_cb)
         vbox.addWidget(drawer_group)
+
+        # === 3. Tampilan, Tema & Mode Layar Sentuh (v1.6.0) ===
+        ui_group = QGroupBox("Tampilan, Tema Aplikasi && Mode Layar Sentuh (v1.6.0)")
+        ui_form = QFormLayout(ui_group)
+        ui_form.setSpacing(8)
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Clean Retail (Terang Modern — Disarankan)", "clean_retail")
+        self.theme_combo.addItem("Dark POS (Mode Gelap — Toko Malam / 24 Jam)", "dark_pos")
+        self.theme_combo.addItem("Classic Retail Pro (Kotak-Kotak Kontras Tinggi)", "classic_pro")
+        self.touch_mode_cb = QCheckBox(
+            "Aktifkan Mode Layar Sentuh di Kasir (tombol besar + Numpad Virtual)"
+        )
+        ui_form.addRow("Tema Tampilan:", self.theme_combo)
+        ui_form.addRow("Layar Sentuh:", self.touch_mode_cb)
+        vbox.addWidget(ui_group)
+
+        # === 4. Struk Berlogo, Rangkap Bon, & Poin Member (v1.5.7 & v1.5.9) ===
+        extra_group = QGroupBox("Kustomisasi Struk Berlogo && Poin Member")
+        ex_form = QFormLayout(extra_group)
+        ex_form.setSpacing(8)
+
+        logo_row = QHBoxLayout()
+        self.logo_path_input = QLineEdit()
+        self.logo_path_input.setPlaceholderText("Opsional: pilih file gambar logo toko (.png/.bmp)")
+        btn_logo = QPushButton("Pilih Logo...")
+        btn_logo.setFixedWidth(100)
+        btn_logo.clicked.connect(self._handle_pick_logo)
+        btn_clear_logo = QPushButton("Hapus")
+        btn_clear_logo.setFixedWidth(65)
+        btn_clear_logo.clicked.connect(self.logo_path_input.clear)
+        logo_row.addWidget(self.logo_path_input, 1)
+        logo_row.addWidget(btn_logo)
+        logo_row.addWidget(btn_clear_logo)
+
+        self.bon_copies_combo = QComboBox()
+        self.bon_copies_combo.addItem("1 Rangkap (Standar)", 1)
+        self.bon_copies_combo.addItem("2 Rangkap Khusus Transaksi Bon (Asli & Arsip Toko)", 2)
+
+        self.poin_enabled_cb = QCheckBox("Aktifkan Poin Member otomatis untuk pelanggan terdaftar")
+        poin_row = QHBoxLayout()
+        self.poin_rp_spin = FlexDoubleSpinBox()
+        self.poin_rp_spin.setRange(1000.0, 10_000_000.0)
+        self.poin_rp_spin.setDecimals(0)
+        self.poin_rp_spin.setPrefix("Rp ")
+        self.poin_rp_spin.setGroupSeparatorShown(True)
+        self.poin_val_spin = FlexDoubleSpinBox()
+        self.poin_val_spin.setRange(1.0, 100_000.0)
+        self.poin_val_spin.setDecimals(0)
+        self.poin_val_spin.setPrefix("Rp ")
+        self.poin_val_spin.setGroupSeparatorShown(True)
+        poin_row.addWidget(QLabel("1 Poin tiap belanja:"))
+        poin_row.addWidget(self.poin_rp_spin)
+        poin_row.addWidget(QLabel("Nilai tukar 1 Poin:"))
+        poin_row.addWidget(self.poin_val_spin)
+
+        ex_form.addRow("Logo Struk:", logo_row)
+        ex_form.addRow("Rangkap Struk Bon:", self.bon_copies_combo)
+        ex_form.addRow("Poin Member:", self.poin_enabled_cb)
+        ex_form.addRow("Aturan Poin:", poin_row)
+        vbox.addWidget(extra_group)
+
+        # === 5. Auto-Backup Terjadwal (v1.5.9) ===
+        bk_group = QGroupBox("Auto-Backup Database Terjadwal")
+        bk_form = QFormLayout(bk_group)
+        bk_form.setSpacing(8)
+        self.auto_backup_cb = QCheckBox("Jalankan backup SQLite otomatis saat aplikasi dibuka")
+
+        bk_dir_row = QHBoxLayout()
+        self.backup_dir_input = QLineEdit()
+        self.backup_dir_input.setPlaceholderText("Kosongkan = folder data/backups (atau pilih Google Drive / Flashdisk)")
+        btn_bk_dir = QPushButton("Pilih Folder...")
+        btn_bk_dir.setFixedWidth(100)
+        btn_bk_dir.clicked.connect(self._handle_pick_backup_dir)
+        btn_bk_now = QPushButton("Backup Sekarang")
+        btn_bk_now.setObjectName("SuccessButton")
+        btn_bk_now.clicked.connect(self._handle_run_auto_backup_now)
+        bk_dir_row.addWidget(self.backup_dir_input, 1)
+        bk_dir_row.addWidget(btn_bk_dir)
+        bk_dir_row.addWidget(btn_bk_now)
+
+        self.backup_keep_spin = QSpinBox()
+        self.backup_keep_spin.setRange(1, 365)
+        self.backup_keep_spin.setSuffix(" file backup terakhir")
+
+        bk_form.addRow("Status:", self.auto_backup_cb)
+        bk_form.addRow("Folder Backup:", bk_dir_row)
+        bk_form.addRow("Rotasi Otomatis:", self.backup_keep_spin)
+        vbox.addWidget(bk_group)
         vbox.addStretch(1)
 
         scroll.setWidget(tab)
@@ -477,6 +568,22 @@ class SettingsView(QWidget):
             self.drawer_trigger_combo.setCurrentIndex(trig_idx)
 
         self.qris_sound_cb.setChecked(bool(self._config.get("qris_sound_enabled", True)))
+
+        theme_idx = self.theme_combo.findData(self._config.get("theme", "clean_retail"))
+        if theme_idx >= 0:
+            self.theme_combo.setCurrentIndex(theme_idx)
+        self.touch_mode_cb.setChecked(bool(self._config.get("touch_mode", False)))
+        self.logo_path_input.setText(str(self._config.get("receipt_logo_path") or ""))
+        bon_idx = self.bon_copies_combo.findData(int(self._config.get("bon_print_copies", 1)))
+        if bon_idx >= 0:
+            self.bon_copies_combo.setCurrentIndex(bon_idx)
+        self.poin_enabled_cb.setChecked(bool(self._config.get("poin_enabled", True)))
+        self.poin_rp_spin.setValue(float(self._config.get("poin_rupiah_per_poin", 10000.0)))
+        self.poin_val_spin.setValue(float(self._config.get("poin_nilai_per_poin", 100.0)))
+        self.auto_backup_cb.setChecked(bool(self._config.get("auto_backup_enabled", True)))
+        self.backup_dir_input.setText(str(self._config.get("auto_backup_dir") or ""))
+        self.backup_keep_spin.setValue(int(self._config.get("auto_backup_keep", 14)))
+
         self._on_mode_changed()
         self._on_drawer_mode_changed()
         self._load_users_table()
@@ -497,6 +604,39 @@ class SettingsView(QWidget):
         )
         self.drawer_pin_combo.setEnabled(drawer_enabled)
         self.drawer_trigger_combo.setEnabled(drawer_enabled)
+
+    def _handle_pick_logo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Pilih Logo Struk Toko",
+            "",
+            "Gambar (*.png *.bmp *.jpg *.jpeg)",
+        )
+        if path:
+            self.logo_path_input.setText(path)
+
+    def _handle_pick_backup_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Pilih Folder Tujuan Auto-Backup",
+            self.backup_dir_input.text().strip(),
+        )
+        if folder:
+            self.backup_dir_input.setText(folder)
+
+    def _handle_run_auto_backup_now(self) -> None:
+        try:
+            cfg = self._collect_config()
+            res = backup_service.run_auto_backup(cfg, force=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Auto-Backup Gagal", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Auto-Backup Berhasil",
+            f"File backup tersimpan:\n{res['file_path']}\n"
+            f"Ukuran: {res['size_kb']} KB • Total tersimpan: {res['kept_count']} file.",
+        )
 
     def _collect_config(self) -> dict:
         store_name = self.store_name_input.text().strip()
@@ -531,6 +671,16 @@ class SettingsView(QWidget):
             "cash_drawer_pin": drawer_pin,
             "cash_drawer_trigger": drawer_trigger,
             "qris_sound_enabled": self.qris_sound_cb.isChecked(),
+            "theme": str(self.theme_combo.currentData() or "clean_retail"),
+            "touch_mode": self.touch_mode_cb.isChecked(),
+            "receipt_logo_path": self.logo_path_input.text().strip(),
+            "bon_print_copies": int(self.bon_copies_combo.currentData() or 1),
+            "poin_enabled": self.poin_enabled_cb.isChecked(),
+            "poin_rupiah_per_poin": float(self.poin_rp_spin.value()),
+            "poin_nilai_per_poin": float(self.poin_val_spin.value()),
+            "auto_backup_enabled": self.auto_backup_cb.isChecked(),
+            "auto_backup_dir": self.backup_dir_input.text().strip(),
+            "auto_backup_keep": int(self.backup_keep_spin.value()),
             "store_info": {
                 "nama": store_name,
                 "alamat": self.store_address_input.text().strip(),
@@ -545,6 +695,15 @@ class SettingsView(QWidget):
             new_cfg = self._collect_config()
             config_service.save_config(new_cfg)
             loaded = config_service.load_config()
+            audit_repo.log_action(
+                aksi="UBAH_PENGATURAN",
+                entitas="config",
+                detail=(
+                    f"Tema={loaded.get('theme')}, Mode={loaded.get('mode')}, "
+                    f"AutoBackup={loaded.get('auto_backup_enabled')}"
+                ),
+                user=self.current_user,
+            )
         except ValueError as exc:
             QMessageBox.warning(self, "Validasi Pengaturan", str(exc))
             return
@@ -557,7 +716,7 @@ class SettingsView(QWidget):
         QMessageBox.information(
             self,
             "Pengaturan Tersimpan",
-            "Pengaturan toko, printer thermal, dan laci kasir berhasil disimpan dan langsung aktif.",
+            "Pengaturan toko, tema tampilan, printer, poin member, dan auto-backup berhasil disimpan & langsung aktif.",
         )
 
     def _handle_test_print(self) -> None:

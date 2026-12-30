@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -39,8 +40,15 @@ from PySide6.QtWidgets import (
 )
 
 from src import database
-from src.models import customer_repo, hold_repo, product_repo, shift_repo, transaction_repo
-from src.services import sound_service
+from src.models import (
+    customer_repo,
+    hold_repo,
+    product_repo,
+    promo_repo,
+    shift_repo,
+    transaction_repo,
+)
+from src.services import barcode_service, config_service, sound_service
 from src.services.pricing_service import calculate_item_price
 from src.ui.pos_dialogs import HeldCartsDialog, QuantityDialog, SearchProductDialog
 from src.ui.return_dialogs import FindTransactionForReturnDialog
@@ -58,13 +66,14 @@ from src.ui.widgets import FlexDoubleSpinBox
 
 
 class PosView(QWidget):
-    """Layar Kasir (POS) gaya SID Retail PRO v5 dengan pembayaran langsung & shortcut lengkap."""
+    """Layar Kasir (POS) modern dengan Split Payment, Promo Otomatis, Poin, Multi-Satuan, & Touch Mode."""
 
     transaction_completed = Signal(dict)
     return_completed = Signal()
     reprint_requested = Signal()
     open_drawer_requested = Signal()
     navigate_requested = Signal(str)
+    cart_updated = Signal(list, float, float, str)
 
     COL_NO = 0
     COL_BARCODE = 1
@@ -84,6 +93,9 @@ class PosView(QWidget):
         self._bayar_touched: bool = False
         self._dp_touched: bool = False
         self._metode_bayar: str = "tunai"
+        self._quick_category_id: Optional[int] = None
+        self._auto_promo_discount: float = 0.0
+        self._touch_mode: bool = False
 
         self._build_ui()
         self._setup_shortcuts()
@@ -157,7 +169,7 @@ class PosView(QWidget):
         scan_row.setSpacing(6)
 
         scan_lbl = QLabel("BARCODE:")
-        scan_lbl.setStyleSheet("font-weight: 800; color: #1E3A8A;")
+        scan_lbl.setStyleSheet("font-weight: 800; background: transparent;")
 
         self.barcode_input = QLineEdit()
         self.barcode_input.setPlaceholderText(
@@ -288,25 +300,35 @@ class PosView(QWidget):
         self.cart_table.doubleClicked.connect(self._edit_selected_qty)
         left_col.addWidget(self.cart_table, 1)
 
-        # --- 4. Tombol Cepat Barang (Rapi, Terbatas Tinggi, Bisa Scroll) ---
+        # --- 4. Tombol Cepat Barang + Filter Kategori (Rapi, Scrollable) ---
         quick_card = QFrame()
         quick_card.setObjectName("Card")
-        quick_card.setMaximumHeight(138)
+        quick_card.setMaximumHeight(168)
         quick_card_vbox = QVBoxLayout(quick_card)
         quick_card_vbox.setContentsMargins(10, 6, 10, 8)
         quick_card_vbox.setSpacing(6)
 
-        quick_hdr = QLabel("Tombol Cepat Barang (Klik Langsung untuk Tambah)")
-        quick_hdr.setStyleSheet("font-size: 12px; font-weight: 800; color: #1E3A8A;")
-        quick_card_vbox.addWidget(quick_hdr)
+        quick_top = QHBoxLayout()
+        quick_top.setSpacing(6)
+        quick_hdr = QLabel("Barang Cepat:")
+        quick_hdr.setStyleSheet("font-size: 12px; font-weight: 800; background: transparent;")
+        quick_top.addWidget(quick_hdr)
+
+        self.quick_cat_row = QHBoxLayout()
+        self.quick_cat_row.setSpacing(4)
+        self.quick_cat_group = QButtonGroup(self)
+        self.quick_cat_group.setExclusive(True)
+        quick_top.addLayout(self.quick_cat_row, 1)
+        quick_card_vbox.addLayout(quick_top)
 
         quick_scroll = QScrollArea()
         quick_scroll.setWidgetResizable(True)
         quick_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        quick_scroll.setStyleSheet("QScrollArea { background-color: #FFFFFF; border: none; }")
+        quick_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        quick_scroll.viewport().setStyleSheet("background: transparent;")
         quick_container = QWidget()
         quick_container.setObjectName("QuickContainer")
-        quick_container.setStyleSheet("QWidget#QuickContainer { background-color: #FFFFFF; }")
+        quick_container.setStyleSheet("QWidget#QuickContainer { background: transparent; }")
         self.quick_grid_layout = QGridLayout(quick_container)
         self.quick_grid_layout.setContentsMargins(0, 0, 2, 0)
         self.quick_grid_layout.setSpacing(6)
@@ -317,11 +339,11 @@ class PosView(QWidget):
         root_layout.addLayout(left_col, 3)
 
         # =====================================================================
-        # KOLOM KANAN: Display Total LED + Panel Pembayaran & Kembalian Penuh
+        # KOLOM KANAN: Display Total LED + Panel Pembayaran & Numpad Touch
         # =====================================================================
         right_widget = QWidget()
-        right_widget.setMinimumWidth(360)
-        right_widget.setMaximumWidth(440)
+        right_widget.setMinimumWidth(368)
+        right_widget.setMaximumWidth(450)
         right_col = QVBoxLayout(right_widget)
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(8)
@@ -335,9 +357,9 @@ class PosView(QWidget):
 
         led_top = QHBoxLayout()
         led_caption = QLabel("TOTAL BELANJA (DISPLAY KASIR)")
-        led_caption.setObjectName("LedTotalCaption")
+        led_caption.setObjectName("LedTitleLabel")
         self.item_count_label = QLabel("0 item")
-        self.item_count_label.setObjectName("LedTotalCaption")
+        self.item_count_label.setObjectName("LedTitleLabel")
         self.item_count_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         led_top.addWidget(led_caption)
         led_top.addStretch(1)
@@ -366,30 +388,32 @@ class PosView(QWidget):
         led_layout.addLayout(led_bottom)
         right_col.addWidget(led_box)
 
-        # --- B. Panel Pembayaran & Kembalian (Dengan Scroll Aman + QStackedWidget) ---
+        # --- B. Panel Pembayaran & Kembalian ---
         pay_card = QFrame()
         pay_card.setObjectName("Card")
         pay_outer = QVBoxLayout(pay_card)
         pay_outer.setContentsMargins(12, 10, 12, 10)
-        pay_outer.setSpacing(8)
+        pay_outer.setSpacing(6)
 
         pay_header = QLabel("PEMBAYARAN & KEMBALIAN")
-        pay_header.setStyleSheet("font-size: 12px; font-weight: 800; color: #1E3A8A;")
+        pay_header.setObjectName("SectionTitle")
         pay_outer.addWidget(pay_header)
 
-        # Pilihan Metode Bayar (Tunai / QRIS / Bon)
+        # Pilihan Metode Bayar (Tunai / QRIS / Bon / Split)
         method_row = QHBoxLayout()
-        method_row.setSpacing(6)
+        method_row.setSpacing(5)
         self.method_group = QButtonGroup(self)
         self.method_group.setExclusive(True)
 
         self.btn_tunai = QPushButton("1. Tunai")
         self.btn_qris = QPushButton("2. QRIS")
-        self.btn_bon = QPushButton("3. Bon / Piutang")
+        self.btn_bon = QPushButton("3. Bon")
+        self.btn_split = QPushButton("4. Split")
         for btn, key in (
             (self.btn_tunai, "tunai"),
             (self.btn_qris, "qris"),
             (self.btn_bon, "bon"),
+            (self.btn_split, "split"),
         ):
             btn.setCheckable(True)
             btn.setProperty("methodButton", True)
@@ -401,14 +425,22 @@ class PosView(QWidget):
         self.btn_tunai.setChecked(True)
         pay_outer.addLayout(method_row)
 
-        # Ringkasan Sub Total & Diskon (Selalu Terlihat Rapi)
+        # Ringkasan Sub Total, Promo Otomatis, Diskon, & Tukar Poin
         summary_form = QFormLayout()
         summary_form.setContentsMargins(0, 2, 0, 2)
-        summary_form.setSpacing(6)
+        summary_form.setSpacing(5)
 
         self.subtotal_label = QLabel("Rp 0")
         self.subtotal_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.subtotal_label.setStyleSheet("font-size: 14px; font-weight: 800;")
+
+        self.promo_info_label = QLabel("")
+        self.promo_info_label.setStyleSheet(
+            f"background-color: {COLOR_STOCK_OK_BG}; color: {COLOR_STOCK_OK_FG}; "
+            "border-radius: 4px; padding: 3px 6px; font-size: 11px; font-weight: 700;"
+        )
+        self.promo_info_label.setVisible(False)
+        self.promo_info_label.setWordWrap(True)
 
         self.diskon_spin = FlexDoubleSpinBox()
         self.diskon_spin.setRange(0.0, 100_000_000.0)
@@ -416,25 +448,62 @@ class PosView(QWidget):
         self.diskon_spin.setSingleStep(500.0)
         self.diskon_spin.setPrefix("Rp ")
         self.diskon_spin.setGroupSeparatorShown(True)
-        self.diskon_spin.setMinimumHeight(30)
+        self.diskon_spin.setMinimumHeight(28)
         self.diskon_spin.valueChanged.connect(self._on_diskon_changed)
+
+        poin_row = QHBoxLayout()
+        self.redeem_poin_spin = QSpinBox()
+        self.redeem_poin_spin.setRange(0, 0)
+        self.redeem_poin_spin.setSuffix(" poin")
+        self.redeem_poin_spin.setEnabled(False)
+        self.redeem_poin_spin.valueChanged.connect(self._on_diskon_changed)
+        self.poin_avail_label = QLabel("Pilih member")
+        self.poin_avail_label.setObjectName("MutedLabel")
+        poin_row.addWidget(self.redeem_poin_spin)
+        poin_row.addWidget(self.poin_avail_label, 1)
 
         summary_form.addRow("Sub Total:", self.subtotal_label)
         summary_form.addRow("Diskon (Rp):", self.diskon_spin)
+        summary_form.addRow("Tukar Poin:", poin_row)
         pay_outer.addLayout(summary_form)
+        pay_outer.addWidget(self.promo_info_label)
 
         divider = QFrame()
         divider.setFrameShape(QFrame.Shape.HLine)
-        divider.setStyleSheet("color: #CBD5E1;")
+        divider.setStyleSheet("color: #64748B;")
         pay_outer.addWidget(divider)
 
-        # Area Metode Spesifik (QStackedWidget: 0=Tunai, 1=QRIS, 2=Bon)
+        # Area Metode Spesifik + Virtual Numpad dibungkus QScrollArea agar bebas tumpang tindih di layar 768px
+        pay_body_scroll = QScrollArea()
+        pay_body_scroll.setWidgetResizable(True)
+        pay_body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        pay_body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        pay_body_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        pay_body_scroll.viewport().setStyleSheet("background: transparent;")
+
+        pay_body_widget = QWidget()
+        pay_body_widget.setObjectName("PayBodyContainer")
+        pay_body_widget.setStyleSheet("QWidget#PayBodyContainer { background: transparent; }")
+        pay_body_vbox = QVBoxLayout(pay_body_widget)
+        pay_body_vbox.setContentsMargins(0, 0, 2, 0)
+        pay_body_vbox.setSpacing(6)
+
         self.method_stack = QStackedWidget()
-        self.method_stack.setStyleSheet("QStackedWidget { background-color: #FFFFFF; }")
+        self.method_stack.setStyleSheet("QStackedWidget { background: transparent; }")
         self.method_stack.addWidget(self._build_tunai_page())
         self.method_stack.addWidget(self._build_qris_page())
         self.method_stack.addWidget(self._build_bon_page())
-        pay_outer.addWidget(self.method_stack, 1)
+        self.method_stack.addWidget(self._build_split_page())
+        pay_body_vbox.addWidget(self.method_stack)
+
+        # Virtual Numpad (Muncul saat Mode Layar Sentuh / Touch Mode aktif)
+        self.touch_numpad_frame = self._build_touch_numpad()
+        self.touch_numpad_frame.setVisible(False)
+        pay_body_vbox.addWidget(self.touch_numpad_frame)
+        pay_body_vbox.addStretch(1)
+
+        pay_body_scroll.setWidget(pay_body_widget)
+        pay_outer.addWidget(pay_body_scroll, 1)
 
         # Tombol Utama Simpan & Cetak (Selalu Tetap di Bawah)
         self.pay_btn = QPushButton("[F8] SIMPAN && CETAK STRUK")
@@ -448,16 +517,65 @@ class PosView(QWidget):
         right_col.addWidget(pay_card, 1)
         root_layout.addWidget(right_widget)
 
+    def _build_touch_numpad(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("TouchNumpad")
+        frame.setStyleSheet("QFrame#TouchNumpad { background: transparent; border: none; }")
+        grid = QGridLayout(frame)
+        grid.setContentsMargins(0, 2, 0, 2)
+        grid.setSpacing(4)
+        keys = [
+            ("7", 0, 0), ("8", 0, 1), ("9", 0, 2), ("⌫", 0, 3),
+            ("4", 1, 0), ("5", 1, 1), ("6", 1, 2), ("C", 1, 3),
+            ("1", 2, 0), ("2", 2, 1), ("3", 2, 2), ("000", 2, 3),
+            ("0", 3, 0), (".", 3, 1), ("Scan/Enter", 3, 2, 1, 2),
+        ]
+        for entry in keys:
+            lbl, r, c = entry[0], entry[1], entry[2]
+            rs = entry[3] if len(entry) > 3 else 1
+            cs = entry[4] if len(entry) > 4 else 1
+            btn = QPushButton(lbl)
+            btn.setProperty("numpadBtn", True)
+            if lbl == "Scan/Enter":
+                btn.setObjectName("PrimaryButton")
+            btn.clicked.connect(lambda _ch=False, k=lbl: self._on_numpad_press(k))
+            grid.addWidget(btn, r, c, rs, cs)
+        return frame
+
+    def _on_numpad_press(self, key: str) -> None:
+        if key == "Scan/Enter":
+            if self.barcode_input.text().strip():
+                self._handle_barcode_enter()
+            else:
+                self._handle_checkout()
+            return
+        cur = self.barcode_input.text()
+        if key == "C":
+            self.barcode_input.clear()
+        elif key == "⌫":
+            self.barcode_input.setText(cur[:-1])
+        else:
+            self.barcode_input.setText(cur + key)
+        self.barcode_input.setFocus()
+
+    def set_touch_mode(self, enabled: bool) -> None:
+        """Mengaktifkan / menonaktifkan Mode Layar Sentuh (tombol besar + Numpad Virtual)."""
+        self._touch_mode = bool(enabled)
+        self.touch_numpad_frame.setVisible(self._touch_mode)
+        self.pay_btn.setMinimumHeight(52 if self._touch_mode else 42)
+        for btn in (self.btn_tunai, self.btn_qris, self.btn_bon, self.btn_split):
+            btn.setMinimumHeight(40 if self._touch_mode else 32)
+
     def _build_tunai_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("TunaiPage")
-        page.setStyleSheet("QWidget#TunaiPage { background-color: #FFFFFF; }")
+        page.setStyleSheet("QWidget#TunaiPage { background: transparent; }")
         vbox = QVBoxLayout(page)
         vbox.setContentsMargins(0, 4, 0, 4)
         vbox.setSpacing(8)
 
         bayar_lbl = QLabel("Uang Tunai Diterima:")
-        bayar_lbl.setStyleSheet("font-weight: 700;")
+        bayar_lbl.setStyleSheet("font-weight: 700; background: transparent;")
         vbox.addWidget(bayar_lbl)
 
         self.bayar_spin = FlexDoubleSpinBox()
@@ -502,12 +620,12 @@ class PosView(QWidget):
         res_layout.setContentsMargins(10, 8, 10, 8)
         self.tunai_result_title = QLabel("KEMBALIAN:")
         self.tunai_result_title.setStyleSheet(
-            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none; background: transparent;"
         )
         self.tunai_result_value = QLabel("Rp 0")
         self.tunai_result_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.tunai_result_value.setStyleSheet(
-            f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+            f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none; background: transparent;"
         )
         res_layout.addWidget(self.tunai_result_title)
         res_layout.addWidget(self.tunai_result_value, 1)
@@ -519,7 +637,7 @@ class PosView(QWidget):
     def _build_qris_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("QrisPage")
-        page.setStyleSheet("QWidget#QrisPage { background-color: #FFFFFF; }")
+        page.setStyleSheet("QWidget#QrisPage { background: transparent; }")
         vbox = QVBoxLayout(page)
         vbox.setContentsMargins(0, 4, 0, 4)
         vbox.setSpacing(8)
@@ -563,13 +681,13 @@ class PosView(QWidget):
     def _build_bon_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("BonPage")
-        page.setStyleSheet("QWidget#BonPage { background-color: #FFFFFF; }")
+        page.setStyleSheet("QWidget#BonPage { background: transparent; }")
         vbox = QVBoxLayout(page)
         vbox.setContentsMargins(0, 4, 0, 4)
         vbox.setSpacing(8)
 
         dp_lbl = QLabel("DP / Bayar Awal (Rp 0 jika Bon Penuh):")
-        dp_lbl.setStyleSheet("font-weight: 700;")
+        dp_lbl.setStyleSheet("font-weight: 700; background: transparent;")
         vbox.addWidget(dp_lbl)
 
         self.dp_spin = FlexDoubleSpinBox()
@@ -594,12 +712,12 @@ class PosView(QWidget):
         bon_res_layout.setContentsMargins(10, 8, 10, 8)
         bon_res_title = QLabel("SISA UTANG NOTA:")
         bon_res_title.setStyleSheet(
-            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
+            f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none; background: transparent;"
         )
         self.bon_sisa_value = QLabel("Rp 0")
         self.bon_sisa_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.bon_sisa_value.setStyleSheet(
-            f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
+            f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none; background: transparent;"
         )
         bon_res_layout.addWidget(bon_res_title)
         bon_res_layout.addWidget(self.bon_sisa_value, 1)
@@ -608,6 +726,48 @@ class PosView(QWidget):
         self.bon_status_label = QLabel("")
         self.bon_status_label.setWordWrap(True)
         vbox.addWidget(self.bon_status_label)
+
+        vbox.addStretch(1)
+        return page
+
+    def _build_split_page(self) -> QWidget:
+        """Halaman Pembayaran Gabungan / Split Payment (Tunai + QRIS + Sisa Bon) v1.5.8."""
+        page = QWidget()
+        page.setObjectName("SplitPage")
+        page.setStyleSheet("QWidget#SplitPage { background: transparent; }")
+        vbox = QVBoxLayout(page)
+        vbox.setContentsMargins(0, 4, 0, 4)
+        vbox.setSpacing(6)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+
+        self.split_tunai_spin = FlexDoubleSpinBox()
+        self.split_tunai_spin.setRange(0.0, 1_000_000_000.0)
+        self.split_tunai_spin.setDecimals(0)
+        self.split_tunai_spin.setPrefix("Rp ")
+        self.split_tunai_spin.setGroupSeparatorShown(True)
+        self.split_tunai_spin.valueChanged.connect(self._recalculate_totals)
+
+        self.split_qris_spin = FlexDoubleSpinBox()
+        self.split_qris_spin.setRange(0.0, 1_000_000_000.0)
+        self.split_qris_spin.setDecimals(0)
+        self.split_qris_spin.setPrefix("Rp ")
+        self.split_qris_spin.setGroupSeparatorShown(True)
+        self.split_qris_spin.valueChanged.connect(self._recalculate_totals)
+
+        self.split_bon_cb = QCheckBox("Catat kekurangan sebagai Bon pelanggan")
+        self.split_bon_cb.toggled.connect(self._recalculate_totals)
+
+        form.addRow("Bayar Tunai:", self.split_tunai_spin)
+        form.addRow("Bayar QRIS:", self.split_qris_spin)
+        vbox.addLayout(form)
+        vbox.addWidget(self.split_bon_cb)
+
+        self.split_status_label = QLabel("Masukkan nominal Tunai & QRIS.")
+        self.split_status_label.setWordWrap(True)
+        self.split_status_label.setStyleSheet("font-weight: 700; padding: 4px 0;")
+        vbox.addWidget(self.split_status_label)
 
         vbox.addStretch(1)
         return page
@@ -683,9 +843,10 @@ class PosView(QWidget):
         self.customer_combo.addItem("— Pelanggan Umum (Tunai / QRIS) —", None)
 
         for cust in self._customers_cache:
+            poin_c = int(cust.get("poin", 0))
             label = (
                 f"{cust['nama']} — Utang: {format_rupiah(cust['total_utang'])} "
-                f"/ Limit: {format_rupiah(cust['limit_utang'])}"
+                f"/ Limit: {format_rupiah(cust['limit_utang'])} • Poin: {poin_c}"
             )
             self.customer_combo.addItem(label, int(cust["id"]))
 
@@ -696,24 +857,60 @@ class PosView(QWidget):
             self.customer_combo.setCurrentIndex(0)
         self.customer_combo.blockSignals(False)
 
-    def _rebuild_quick_products_grid(self) -> None:
+    def _rebuild_quick_category_pills(self) -> None:
+        while self.quick_cat_row.count():
+            item = self.quick_cat_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                self.quick_cat_group.removeButton(w)
+                w.setParent(None)
+                w.deleteLater()
+
+        cats = product_repo.list_categories()[:5]
+        entries: list[tuple[str, Optional[int]]] = [("Semua", None)] + [
+            (str(c["nama_kategori"])[:14], int(c["id"])) for c in cats
+        ]
+        for lbl, cid in entries:
+            btn = QPushButton(lbl)
+            btn.setCheckable(True)
+            btn.setProperty("catPill", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if cid == self._quick_category_id:
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _c=False, cat_id=cid: self._select_quick_category(cat_id))
+            self.quick_cat_group.addButton(btn)
+            self.quick_cat_row.addWidget(btn)
+        self.quick_cat_row.addStretch(1)
+
+    def _select_quick_category(self, category_id: Optional[int]) -> None:
+        self._quick_category_id = category_id
+        self._rebuild_quick_products_grid(rebuild_pills=False)
+
+    def _rebuild_quick_products_grid(self, rebuild_pills: bool = True) -> None:
+        if rebuild_pills:
+            self._rebuild_quick_category_pills()
         while self.quick_grid_layout.count():
             item = self.quick_grid_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.setParent(None)
                 widget.deleteLater()
 
-        products = product_repo.list_products(active_only=True, limit=12)
+        products = product_repo.list_products(
+            category_id=self._quick_category_id, active_only=True, limit=12
+        )
         if not products:
             empty_box = QWidget()
-            empty_box.setStyleSheet("background-color: #FFFFFF;")
+            empty_box.setStyleSheet("background: transparent;")
             empty_vbox = QVBoxLayout(empty_box)
             empty_vbox.setContentsMargins(8, 6, 8, 6)
             empty_vbox.setSpacing(6)
             empty_vbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             msg = QLabel(
-                "Belum ada barang di database. Tambahkan produk baru atau import dari Excel/CSV/PDF."
+                "Belum ada barang pada kategori ini. Tambahkan produk atau import dari Excel/CSV/PDF."
+                if self._quick_category_id is not None
+                else "Belum ada barang di database. Tambahkan produk baru atau import dari Excel/CSV/PDF."
             )
             msg.setObjectName("MutedLabel")
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -744,7 +941,7 @@ class PosView(QWidget):
             )
             btn = QPushButton(text)
             btn.setProperty("quickItemButton", True)
-            btn.setMinimumHeight(44)
+            btn.setMinimumHeight(48 if self._touch_mode else 42)
             btn.setEnabled(stok > 0)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(
@@ -822,9 +1019,27 @@ class PosView(QWidget):
                 add_qty=None if is_curah_base else float(max(1, qty_hint)),
                 unit_id=unit_id,
             )
-        else:
-            self._open_search_dialog(initial_keyword=raw_text)
+            QTimer.singleShot(0, self.focus_barcode_input)
+            return
 
+        # Coba urai barcode timbangan digital (prefiks 20–29, mis. 210012301250C -> PLU 00123, berat 1.25 kg)
+        scale_info = barcode_service.parse_scale_barcode(raw_text)
+        if scale_info is not None:
+            scale_prod = (
+                product_repo.get_by_barcode(scale_info["plu"], active_only=True)
+                or product_repo.get_by_barcode(scale_info["plu_short"], active_only=True)
+            )
+            if scale_prod is not None:
+                if scale_info["mode"] == "weight" and scale_info["weight_kg"]:
+                    add_kg = float(scale_info["weight_kg"])
+                else:
+                    harga = float(scale_prod["harga_jual"] or 0.0)
+                    add_kg = round(float(scale_info["price_rp"]) / harga, 3) if harga > 0 else 1.0
+                self._add_product_to_cart(scale_prod, add_qty=add_kg, unit_id=None)
+                QTimer.singleShot(0, self.focus_barcode_input)
+                return
+
+        self._open_search_dialog(initial_keyword=raw_text)
         QTimer.singleShot(0, self.focus_barcode_input)
 
     def _open_search_dialog(self, initial_keyword: str = "") -> None:
@@ -1171,7 +1386,7 @@ class PosView(QWidget):
             self.method_stack.setCurrentIndex(0)
         elif method == "qris":
             self.method_stack.setCurrentIndex(1)
-        else:
+        elif method == "bon":
             self.method_stack.setCurrentIndex(2)
             current = self._selected_customer()
             if current is None or float(current["limit_utang"]) <= 0:
@@ -1181,6 +1396,17 @@ class PosView(QWidget):
                         if combo_idx >= 0:
                             self.customer_combo.setCurrentIndex(combo_idx)
                         break
+        else:
+            self.method_stack.setCurrentIndex(3)
+            gt = self._current_grand_total()
+            if self.split_tunai_spin.value() == 0 and self.split_qris_spin.value() == 0 and gt > 0:
+                half = round(gt / 2.0, 0)
+                self.split_tunai_spin.blockSignals(True)
+                self.split_qris_spin.blockSignals(True)
+                self.split_tunai_spin.setValue(half)
+                self.split_qris_spin.setValue(max(0.0, gt - half))
+                self.split_tunai_spin.blockSignals(False)
+                self.split_qris_spin.blockSignals(False)
 
         self._recalculate_totals()
 
@@ -1204,17 +1430,72 @@ class PosView(QWidget):
     def _current_subtotal(self) -> float:
         return round(sum(float(item["subtotal"]) for item in self._cart), 2)
 
+    def _current_poin_discount(self) -> float:
+        redeem = int(self.redeem_poin_spin.value())
+        if redeem <= 0:
+            return 0.0
+        cfg = config_service.load_config()
+        val_per_poin = float(cfg.get("poin_nilai_per_poin", 100.0))
+        return round(redeem * val_per_poin, 2)
+
+    def _current_total_discount(self) -> float:
+        subtotal = self._current_subtotal()
+        manual_and_promo = round(float(self.diskon_spin.value()) + self._auto_promo_discount, 2)
+        poin_disc = self._current_poin_discount()
+        return round(min(subtotal, manual_and_promo + poin_disc), 2)
+
     def _current_grand_total(self) -> float:
         subtotal = self._current_subtotal()
-        diskon = min(subtotal, round(float(self.diskon_spin.value()), 2))
-        return round(max(0.0, subtotal - diskon), 2)
+        return round(max(0.0, subtotal - self._current_total_discount()), 2)
 
     def _recalculate_totals(self) -> None:
         subtotal = self._current_subtotal()
+
+        # Evaluasi promo aktif otomatis (v1.5.7)
+        promo_eval = promo_repo.evaluate_cart_promos(self._cart)
+        self._auto_promo_discount = float(promo_eval["total_promo_discount"])
+        applied_promos = promo_eval["applied_promos"]
+        if self._auto_promo_discount > 0 and applied_promos:
+            names = ", ".join({p["promo_nama"] for p in applied_promos})
+            self.promo_info_label.setText(
+                f"Promo Aktif ({names}): -{format_rupiah(self._auto_promo_discount)}"
+            )
+            self.promo_info_label.setVisible(True)
+        else:
+            self.promo_info_label.setVisible(False)
+
+        # Update batas penukaran poin member terpilih
+        cust = self._selected_customer()
+        cfg = config_service.load_config()
+        poin_enabled = bool(cfg.get("poin_enabled", True))
+        val_per_poin = float(cfg.get("poin_nilai_per_poin", 100.0))
+        self.redeem_poin_spin.blockSignals(True)
+        if poin_enabled and cust is not None and int(cust.get("poin", 0)) > 0:
+            avail_p = int(cust.get("poin", 0))
+            self.redeem_poin_spin.setEnabled(True)
+            self.redeem_poin_spin.setMaximum(avail_p)
+            if self.redeem_poin_spin.value() > avail_p:
+                self.redeem_poin_spin.setValue(avail_p)
+            red_val = self.redeem_poin_spin.value() * val_per_poin
+            self.poin_avail_label.setText(
+                f"Tersedia {avail_p} poin (-{format_rupiah(red_val)})"
+                if red_val > 0
+                else f"Tersedia {avail_p} poin (1p={format_rupiah(val_per_poin)})"
+            )
+        else:
+            self.redeem_poin_spin.setValue(0)
+            self.redeem_poin_spin.setMaximum(0)
+            self.redeem_poin_spin.setEnabled(False)
+            self.poin_avail_label.setText(
+                "0 poin" if cust is not None else "Pilih member"
+            )
+        self.redeem_poin_spin.blockSignals(False)
+
+        max_manual_disc = max(0.0, round(subtotal - self._auto_promo_discount, 2))
         self.diskon_spin.blockSignals(True)
-        self.diskon_spin.setMaximum(subtotal)
-        if self.diskon_spin.value() > subtotal:
-            self.diskon_spin.setValue(subtotal)
+        self.diskon_spin.setMaximum(max_manual_disc)
+        if self.diskon_spin.value() > max_manual_disc:
+            self.diskon_spin.setValue(max_manual_disc)
         self.diskon_spin.blockSignals(False)
 
         grand_total = self._current_grand_total()
@@ -1250,11 +1531,11 @@ class PosView(QWidget):
                 )
                 self.tunai_result_title.setText("KEMBALIAN:")
                 self.tunai_result_title.setStyleSheet(
-                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none; background: transparent;"
                 )
                 self.tunai_result_value.setText(format_rupiah(diff))
                 self.tunai_result_value.setStyleSheet(
-                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none;"
+                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OK_FG}; border: none; background: transparent;"
                 )
             else:
                 self.tunai_result_box.setStyleSheet(
@@ -1263,11 +1544,11 @@ class PosView(QWidget):
                 )
                 self.tunai_result_title.setText("KURANG BAYAR:")
                 self.tunai_result_title.setStyleSheet(
-                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
+                    f"font-size: 12px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none; background: transparent;"
                 )
                 self.tunai_result_value.setText(format_rupiah(abs(diff)))
                 self.tunai_result_value.setStyleSheet(
-                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
+                    f"font-size: 18px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none; background: transparent;"
                 )
                 can_checkout = False
         elif self._metode_bayar == "qris":
@@ -1286,11 +1567,10 @@ class PosView(QWidget):
                     "font-size: 13px; font-weight: 800;"
                 )
                 can_checkout = False
-        else:
+        elif self._metode_bayar == "bon":
             dp_val = round(float(self.dp_spin.value()), 2)
             sisa_nota = round(max(0.0, grand_total - min(grand_total, dp_val)), 2)
             self.bon_sisa_value.setText(format_rupiah(sisa_nota))
-            cust = self._selected_customer()
             if cust is None:
                 msg = (
                     "Belum ada pelanggan terdaftar. Tambahkan pelanggan di menu Piutang / Bon."
@@ -1312,7 +1592,7 @@ class PosView(QWidget):
                         "border: 1px solid #FCA5A5; border-radius: 4px; }"
                     )
                     self.bon_sisa_value.setStyleSheet(
-                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none;"
+                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_OUT_FG}; border: none; background: transparent;"
                     )
                     self.bon_status_label.setText(
                         f"MELEBIHI LIMIT! Estimasi utang {cust['nama']} "
@@ -1326,7 +1606,7 @@ class PosView(QWidget):
                         "border: 1px solid #FCD34D; border-radius: 4px; }"
                     )
                     self.bon_sisa_value.setStyleSheet(
-                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none;"
+                        f"font-size: 17px; font-weight: 800; color: {COLOR_STOCK_LOW_FG}; border: none; background: transparent;"
                     )
                     self.bon_status_label.setText(
                         f"Pelanggan: {cust['nama']}\n"
@@ -1336,9 +1616,55 @@ class PosView(QWidget):
                     self.bon_status_label.setObjectName("MutedLabel")
                 self.bon_status_label.style().unpolish(self.bon_status_label)
                 self.bon_status_label.style().polish(self.bon_status_label)
+        else:
+            # Mode Split Payment (Gabungan Tunai + QRIS + opsional Bon)
+            s_tunai = round(float(self.split_tunai_spin.value()), 2)
+            s_qris = round(float(self.split_qris_spin.value()), 2)
+            paid_sum = round(s_tunai + s_qris, 2)
+            shortfall = round(grand_total - paid_sum, 2)
+            if shortfall <= 0:
+                kembalian = abs(shortfall)
+                self.split_status_label.setText(
+                    f"LUNAS GABUNGAN (Tunai {format_rupiah(s_tunai)} + QRIS {format_rupiah(s_qris)})"
+                    + (f" • Kembalian: {format_rupiah(kembalian)}" if kembalian > 0 else "")
+                )
+                self.split_status_label.setStyleSheet(
+                    f"color: {COLOR_STOCK_OK_FG}; font-weight: 800;"
+                )
+            elif self.split_bon_cb.isChecked():
+                if cust is None:
+                    self.split_status_label.setText("Pilih pelanggan terdaftar untuk sisa Bon.")
+                    self.split_status_label.setStyleSheet("color: #EF4444; font-weight: 800;")
+                    can_checkout = False
+                elif float(cust["total_utang"]) + shortfall > float(cust["limit_utang"]):
+                    self.split_status_label.setText(
+                        f"Sisa Bon {format_rupiah(shortfall)} melebihi limit utang {cust['nama']}!"
+                    )
+                    self.split_status_label.setStyleSheet("color: #EF4444; font-weight: 800;")
+                    can_checkout = False
+                else:
+                    self.split_status_label.setText(
+                        f"Tunai {format_rupiah(s_tunai)} + QRIS {format_rupiah(s_qris)} + Bon {format_rupiah(shortfall)}"
+                    )
+                    self.split_status_label.setStyleSheet(
+                        f"color: {COLOR_STOCK_LOW_FG}; font-weight: 800;"
+                    )
+            else:
+                self.split_status_label.setText(
+                    f"Kurang bayar {format_rupiah(shortfall)} (tambahkan nominal atau centang Bon)."
+                )
+                self.split_status_label.setStyleSheet("color: #EF4444; font-weight: 800;")
+                can_checkout = False
 
         self.pay_btn.setEnabled(can_checkout)
         self.edit_qty_btn.setEnabled(has_items)
+        # Kirim update real-time ke Layar Pembeli (CustomerDisplayWindow)
+        self.cart_updated.emit(
+            list(self._cart),
+            grand_total,
+            self._current_total_discount(),
+            self._metode_bayar,
+        )
 
     def _handle_clear_cart(self) -> None:
         if not self._cart:
@@ -1360,10 +1686,15 @@ class PosView(QWidget):
 
     def _reset_cart(self) -> None:
         self._cart.clear()
+        self._auto_promo_discount = 0.0
         self.diskon_spin.setValue(0.0)
+        self.redeem_poin_spin.setValue(0)
         self._bayar_touched = False
         self._dp_touched = False
         self.qris_confirm_cb.setChecked(False)
+        self.split_tunai_spin.setValue(0.0)
+        self.split_qris_spin.setValue(0.0)
+        self.split_bon_cb.setChecked(False)
         self._metode_bayar = "tunai"
         self.btn_tunai.setChecked(True)
         self.method_stack.setCurrentIndex(0)
@@ -1376,6 +1707,8 @@ class PosView(QWidget):
         self.diskon_spin.interpretText()
         self.bayar_spin.interpretText()
         self.dp_spin.interpretText()
+        self.split_tunai_spin.interpretText()
+        self.split_qris_spin.interpretText()
         self._recalculate_totals()
 
         if not self._cart:
@@ -1395,21 +1728,35 @@ class PosView(QWidget):
             )
             return
 
-        diskon = round(float(self.diskon_spin.value()), 2)
+        diskon_non_poin = round(float(self.diskon_spin.value()) + self._auto_promo_discount, 2)
+        redeem_poin = int(self.redeem_poin_spin.value())
         grand_total = self._current_grand_total()
         method = self._metode_bayar
         cust = self._selected_customer()
         customer_id: Optional[int] = int(cust["id"]) if cust is not None else None
+        split_payload: Optional[list[dict]] = None
 
         if method == "tunai":
             bayar = round(float(self.bayar_spin.value()), 2)
         elif method == "qris":
             bayar = grand_total
-        else:
+        elif method == "bon":
             if cust is None:
                 QMessageBox.warning(self, "Validasi Bon", "Pilih pelanggan terlebih dahulu.")
                 return
             bayar = round(float(self.dp_spin.value()), 2)
+        else:
+            s_tunai = round(float(self.split_tunai_spin.value()), 2)
+            s_qris = round(float(self.split_qris_spin.value()), 2)
+            shortfall = round(max(0.0, grand_total - (s_tunai + s_qris)), 2)
+            split_payload = []
+            if s_tunai > 0:
+                split_payload.append({"metode": "tunai", "jumlah": s_tunai})
+            if s_qris > 0:
+                split_payload.append({"metode": "qris", "jumlah": s_qris})
+            if shortfall > 0 and self.split_bon_cb.isChecked():
+                split_payload.append({"metode": "bon", "jumlah": shortfall})
+            bayar = round(s_tunai + s_qris, 2)
 
         grosir_flags = [bool(item["is_grosir"]) for item in self._cart]
         payload_items = [
@@ -1420,15 +1767,21 @@ class PosView(QWidget):
             }
             for item in self._cart
         ]
+        cfg = config_service.load_config()
 
         try:
             trx = transaction_repo.create_transaction(
                 user_id=int(self.current_user["id"]),
                 items=payload_items,
-                metode_bayar=method,
+                metode_bayar="tunai" if method == "split" else method,
                 bayar=bayar,
-                diskon=diskon,
+                diskon=diskon_non_poin,
                 customer_id=customer_id,
+                split_payments=split_payload,
+                poin_redeemed=redeem_poin,
+                poin_rupiah_per_poin=float(cfg.get("poin_rupiah_per_poin", 10000.0)),
+                poin_nilai_per_poin=float(cfg.get("poin_nilai_per_poin", 100.0)),
+                poin_enabled=bool(cfg.get("poin_enabled", True)),
             )
         except ValueError as exc:
             QMessageBox.warning(self, "Validasi Transaksi", str(exc))
@@ -1453,17 +1806,19 @@ class PosView(QWidget):
         self._reset_cart()
         self.refresh_data()
 
-        metode = str(trx["metode_bayar"]).upper()
+        metode = "SPLIT" if int(trx.get("is_split", 0)) == 1 else str(trx["metode_bayar"]).upper()
         lines = [
             f"Nomor Struk: {trx['nomor_struk']}",
             f"Metode Bayar: {metode} ({str(trx['status_bayar']).upper()})",
             f"Total Belanja: {format_rupiah(trx['total_harga'])}",
             f"Dibayar: {format_rupiah(trx['bayar'])}",
         ]
-        if trx["metode_bayar"] == "tunai":
+        if float(trx.get("kembalian", 0.0)) > 0:
             lines.append(f"Kembalian: {format_rupiah(trx['kembalian'])}")
         elif float(trx["sisa_utang"]) > 0:
             lines.append(f"Sisa Utang Nota: {format_rupiah(trx['sisa_utang'])}")
+        if int(trx.get("poin_earned", 0)) > 0:
+            lines.append(f"Poin Member Didapat: +{trx['poin_earned']} poin")
 
         self.last_trx_label.setText(
             f"Nota terakhir: {trx['nomor_struk']} • "

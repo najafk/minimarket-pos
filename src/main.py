@@ -28,7 +28,7 @@ from src.services import config_service
 from src.ui.login_window import LoginWindow
 from src.ui.main_window import MainWindow
 from src.ui.setup_dialog import SetupWizardDialog
-from src.ui.styles import APP_STYLESHEET
+from src.ui.styles import get_theme_stylesheet
 
 _CRASH_LOG_FH = None
 
@@ -191,10 +191,10 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("Kasir Minimarket")
-    app.setStyleSheet(APP_STYLESHEET)
+    runtime_config = config_service.load_config()
+    app.setStyleSheet(get_theme_stylesheet(str(runtime_config.get("theme", "clean_retail"))))
     _install_exception_hook()
 
-    runtime_config = config_service.load_config()
     controller = AppController(printer_config=runtime_config)
     if not controller.start():
         return 0

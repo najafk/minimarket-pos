@@ -20,7 +20,7 @@ PBKDF2_ALGORITHM: str = "sha256"
 PBKDF2_ITERATIONS: int = 100_000
 SALT_LENGTH: int = 16
 HASH_SCHEME: str = "pbkdf2_sha256"
-SCHEMA_VERSION: int = 4
+SCHEMA_VERSION: int = 9
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -83,6 +83,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         alamat TEXT,
         limit_utang REAL NOT NULL DEFAULT 0,
         total_utang REAL NOT NULL DEFAULT 0,
+        poin INTEGER NOT NULL DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
@@ -104,6 +105,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         void_reason TEXT,
         voided_at TEXT,
         voided_by INTEGER REFERENCES users(id),
+        poin_earned INTEGER NOT NULL DEFAULT 0,
+        poin_redeemed INTEGER NOT NULL DEFAULT 0,
+        poin_discount REAL NOT NULL DEFAULT 0,
+        is_split INTEGER NOT NULL DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
@@ -119,6 +124,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         unit_name TEXT,
         unit_qty REAL,
         unit_conversion REAL NOT NULL DEFAULT 1.0
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS transaction_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+        metode TEXT NOT NULL CHECK(metode IN ('tunai', 'qris', 'bon')),
+        jumlah REAL NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
     """
@@ -224,6 +238,102 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS suppliers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nama TEXT NOT NULL,
+        sales_nama TEXT,
+        no_hp TEXT,
+        alamat TEXT,
+        catatan TEXT,
+        total_utang REAL NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS purchases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nomor_faktur TEXT UNIQUE NOT NULL,
+        supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        tanggal TEXT NOT NULL,
+        jatuh_tempo TEXT,
+        subtotal REAL NOT NULL DEFAULT 0,
+        diskon REAL NOT NULL DEFAULT 0,
+        ongkir REAL NOT NULL DEFAULT 0,
+        total_harga REAL NOT NULL DEFAULT 0,
+        bayar REAL NOT NULL DEFAULT 0,
+        sisa_utang REAL NOT NULL DEFAULT 0,
+        metode_bayar TEXT NOT NULL CHECK(metode_bayar IN ('lunas', 'tempo')),
+        status_bayar TEXT NOT NULL CHECK(status_bayar IN ('lunas', 'sebagian', 'tempo')),
+        hpp_mode TEXT NOT NULL DEFAULT 'moving_average',
+        catatan TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS purchase_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        purchase_id INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        qty REAL NOT NULL,
+        unit_name TEXT,
+        unit_qty REAL,
+        unit_conversion REAL NOT NULL DEFAULT 1.0,
+        harga_beli_satuan REAL NOT NULL,
+        subtotal REAL NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supplier_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+        purchase_id INTEGER REFERENCES purchases(id),
+        jumlah_bayar REAL NOT NULL,
+        catatan TEXT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS product_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        batch_code TEXT,
+        expired_date TEXT NOT NULL,
+        qty REAL NOT NULL DEFAULT 0,
+        catatan TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS promos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nama TEXT NOT NULL,
+        tipe TEXT NOT NULL CHECK(tipe IN ('percent', 'nominal', 'bundle')),
+        product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+        category_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
+        min_qty REAL NOT NULL DEFAULT 1,
+        discount_value REAL NOT NULL DEFAULT 0,
+        free_qty REAL NOT NULL DEFAULT 0,
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        username TEXT,
+        aksi TEXT NOT NULL,
+        entitas TEXT NOT NULL,
+        entitas_id TEXT,
+        detail TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
     "CREATE INDEX IF NOT EXISTS idx_products_nama ON products(nama);",
     "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);",
     "CREATE INDEX IF NOT EXISTS idx_products_active_nama ON products(is_active, nama);",
@@ -235,6 +345,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);",
     "CREATE INDEX IF NOT EXISTS idx_transactions_customer_id ON transactions(customer_id);",
     "CREATE INDEX IF NOT EXISTS idx_transaction_items_transaction_id ON transaction_items(transaction_id);",
+    "CREATE INDEX IF NOT EXISTS idx_transaction_payments_trx_id ON transaction_payments(transaction_id);",
     "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer_id ON debt_payments(customer_id);",
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id);",
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_created_at ON stock_movements(created_at DESC);",
@@ -245,6 +356,14 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_return_items_trx_item_id ON return_items(transaction_item_id);",
     "CREATE INDEX IF NOT EXISTS idx_cashier_shifts_status ON cashier_shifts(status, opened_at DESC);",
     "CREATE INDEX IF NOT EXISTS idx_cash_drawer_movements_shift_id ON cash_drawer_movements(shift_id);",
+    "CREATE INDEX IF NOT EXISTS idx_purchases_supplier_id ON purchases(supplier_id);",
+    "CREATE INDEX IF NOT EXISTS idx_purchases_tanggal ON purchases(tanggal DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_purchase_items_purchase_id ON purchase_items(purchase_id);",
+    "CREATE INDEX IF NOT EXISTS idx_supplier_payments_supplier_id ON supplier_payments(supplier_id);",
+    "CREATE INDEX IF NOT EXISTS idx_product_batches_product_id ON product_batches(product_id);",
+    "CREATE INDEX IF NOT EXISTS idx_product_batches_expired ON product_batches(expired_date ASC);",
+    "CREATE INDEX IF NOT EXISTS idx_promos_active_dates ON promos(is_active, start_date, end_date);",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);",
 )
 
 
@@ -351,6 +470,13 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "transaction_items", "unit_name", "TEXT")
     _ensure_column(conn, "transaction_items", "unit_qty", "REAL")
     _ensure_column(conn, "transaction_items", "unit_conversion", "REAL NOT NULL DEFAULT 1.0")
+    # Migrasi v6 -> v7 (v1.5.7): poin pelanggan & transaksi
+    _ensure_column(conn, "customers", "poin", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "transactions", "poin_earned", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "transactions", "poin_redeemed", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "transactions", "poin_discount", "REAL NOT NULL DEFAULT 0")
+    # Migrasi v7 -> v8 (v1.5.8): penanda split payment pada transactions
+    _ensure_column(conn, "transactions", "is_split", "INTEGER NOT NULL DEFAULT 0")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 

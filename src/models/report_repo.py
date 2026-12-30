@@ -284,3 +284,162 @@ def list_transactions(
         return [dict(row) for row in rows]
 
 
+def get_daily_sales_trend(
+    days: int = 7,
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Mengambil tren omzet & estimasi laba kotor harian selama N hari terakhir untuk grafik Beranda."""
+    from datetime import timedelta
+
+    n_days = max(1, min(90, int(days)))
+    today = date.today()
+    start_day = today - timedelta(days=n_days - 1)
+    start_ts = f"{start_day.isoformat()} 00:00:00"
+    end_ts = f"{today.isoformat()} 23:59:59"
+
+    omzet_map: dict[str, float] = {}
+    hpp_map: dict[str, float] = {}
+    trx_map: dict[str, int] = {}
+
+    with closing(database.get_connection(db_path)) as conn:
+        for r in conn.execute(
+            """
+            SELECT
+                SUBSTR(created_at, 1, 10) AS tgl,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(total_harga), 0.0) AS omzet
+            FROM transactions
+            WHERE COALESCE(is_void, 0) = 0 AND created_at BETWEEN ? AND ?
+            GROUP BY SUBSTR(created_at, 1, 10);
+            """,
+            (start_ts, end_ts),
+        ).fetchall():
+            omzet_map[str(r["tgl"])] = float(r["omzet"])
+            trx_map[str(r["tgl"])] = int(r["cnt"])
+
+        for r in conn.execute(
+            """
+            SELECT
+                SUBSTR(t.created_at, 1, 10) AS tgl,
+                COALESCE(SUM(ti.harga_beli_saat_itu * ti.qty), 0.0) AS hpp
+            FROM transaction_items ti
+            JOIN transactions t ON t.id = ti.transaction_id
+            WHERE COALESCE(t.is_void, 0) = 0 AND t.created_at BETWEEN ? AND ?
+            GROUP BY SUBSTR(t.created_at, 1, 10);
+            """,
+            (start_ts, end_ts),
+        ).fetchall():
+            hpp_map[str(r["tgl"])] = float(r["hpp"])
+
+    result: list[dict] = []
+    for i in range(n_days):
+        d = start_day + timedelta(days=i)
+        d_str = d.isoformat()
+        omzet = round(omzet_map.get(d_str, 0.0), 2)
+        hpp = round(hpp_map.get(d_str, 0.0), 2)
+        result.append(
+            {
+                "date": d_str,
+                "label": d.strftime("%d/%m"),
+                "omzet": omzet,
+                "laba": round(max(0.0, omzet - hpp), 2),
+                "transaksi": trx_map.get(d_str, 0),
+            }
+        )
+    return result
+
+
+def get_payment_method_breakdown(
+    start_date: DateInput,
+    end_date: DateInput,
+    db_path: DbPath = None,
+) -> dict[str, float]:
+    """Menghitung rasio metode pembayaran (Tunai, QRIS, Bon) termasuk transaksi Split Payment."""
+    _, _, start_ts, end_ts = _normalize_date_bounds(start_date, end_date)
+    totals = {"tunai": 0.0, "qris": 0.0, "bon": 0.0}
+
+    with closing(database.get_connection(db_path)) as conn:
+        # 1. Transaksi dengan rincian di transaction_payments (termasuk split)
+        split_rows = conn.execute(
+            """
+            SELECT tp.metode, COALESCE(SUM(tp.jumlah), 0.0) AS total
+            FROM transaction_payments tp
+            JOIN transactions t ON t.id = tp.transaction_id
+            WHERE COALESCE(t.is_void, 0) = 0 AND t.created_at BETWEEN ? AND ?
+            GROUP BY tp.metode;
+            """,
+            (start_ts, end_ts),
+        ).fetchall()
+        for r in split_rows:
+            m = str(r["metode"]).lower()
+            if m in totals:
+                totals[m] = round(totals[m] + float(r["total"]), 2)
+
+        # 2. Transaksi lama tanpa baris di transaction_payments
+        legacy_rows = conn.execute(
+            """
+            SELECT
+                t.metode_bayar,
+                COALESCE(SUM(t.bayar - t.kembalian), 0.0) AS paid_net,
+                COALESCE(SUM(t.sisa_utang), 0.0) AS debt_part
+            FROM transactions t
+            WHERE COALESCE(t.is_void, 0) = 0
+              AND t.created_at BETWEEN ? AND ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id
+              )
+            GROUP BY t.metode_bayar;
+            """,
+            (start_ts, end_ts),
+        ).fetchall()
+        for r in legacy_rows:
+            m = str(r["metode_bayar"]).lower()
+            paid_net = float(r["paid_net"])
+            debt_part = float(r["debt_part"])
+            if m == "tunai":
+                totals["tunai"] = round(totals["tunai"] + paid_net, 2)
+            elif m == "qris":
+                totals["qris"] = round(totals["qris"] + paid_net, 2)
+            else:
+                totals["tunai"] = round(totals["tunai"] + paid_net, 2)
+                totals["bon"] = round(totals["bon"] + debt_part, 2)
+
+    return totals
+
+
+def get_hourly_sales_distribution(
+    start_date: DateInput,
+    end_date: DateInput,
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Menghitung distribusi jumlah nota & omzet per jam (00–23) untuk grafik Jam Ramai."""
+    _, _, start_ts, end_ts = _normalize_date_bounds(start_date, end_date)
+    by_hour: dict[int, tuple[int, float]] = {}
+    with closing(database.get_connection(db_path)) as conn:
+        for r in conn.execute(
+            """
+            SELECT
+                CAST(SUBSTR(created_at, 12, 2) AS INTEGER) AS jam,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(total_harga), 0.0) AS omzet
+            FROM transactions
+            WHERE COALESCE(is_void, 0) = 0 AND created_at BETWEEN ? AND ?
+            GROUP BY jam;
+            """,
+            (start_ts, end_ts),
+        ).fetchall():
+            if r["jam"] is not None:
+                by_hour[int(r["jam"])] = (int(r["cnt"]), float(r["omzet"]))
+
+    return [
+        {
+            "hour": h,
+            "label": f"{h:02d}",
+            "transaksi": by_hour.get(h, (0, 0.0))[0],
+            "omzet": round(by_hour.get(h, (0, 0.0))[1], 2),
+        }
+        for h in range(24)
+    ]
+
+
+

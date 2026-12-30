@@ -288,7 +288,17 @@ def format_receipt_text(
     lines.append(_lr_line("TOTAL", f"Rp {_format_money(total_harga)}", width))
     lines.append(sep_single)
 
-    lines.append(_lr_line("Metode", metode_label, width))
+    payments = transaction_data.get("payments") or []
+    is_split = bool(transaction_data.get("is_split")) or len(payments) > 1
+    if is_split and payments:
+        lines.append(_lr_line("Metode", "SPLIT (GABUNGAN)", width))
+        for sp in payments:
+            m_lbl = {"tunai": "Tunai", "qris": "QRIS", "bon": "Bon"}.get(
+                str(sp.get("metode", "")).lower(), str(sp.get("metode", "")).upper()
+            )
+            lines.append(_lr_line(f"  {m_lbl}", f"Rp {_format_money(float(sp.get('jumlah', 0.0)))}", width))
+    else:
+        lines.append(_lr_line("Metode", metode_label, width))
     bayar_label = "Bayar / DP" if metode_raw == "bon" else "Bayar"
     lines.append(_lr_line(bayar_label, f"Rp {_format_money(bayar)}", width))
 
@@ -296,6 +306,15 @@ def format_receipt_text(
         lines.append(_lr_line("Sisa Utang", f"Rp {_format_money(sisa_utang)}", width))
     else:
         lines.append(_lr_line("Kembalian", f"Rp {_format_money(kembalian)}", width))
+
+    poin_earned = int(transaction_data.get("poin_earned") or 0)
+    poin_redeemed = int(transaction_data.get("poin_redeemed") or 0)
+    if poin_earned > 0 or poin_redeemed > 0:
+        lines.append(sep_single)
+        if poin_redeemed > 0:
+            lines.append(_lr_line("Poin Ditukar", f"-{poin_redeemed} poin", width))
+        if poin_earned > 0:
+            lines.append(_lr_line("Poin Didapat", f"+{poin_earned} poin", width))
 
     # === Footer ===
     lines.append(sep_double)
@@ -315,6 +334,10 @@ def should_open_drawer_for_transaction(
         return False
     if trigger == "all":
         return True
+    payments = transaction_data.get("payments") or []
+    for sp in payments:
+        if str(sp.get("metode") or "").lower() == "tunai" and float(sp.get("jumlah") or 0.0) > 0:
+            return True
     metode = str(transaction_data.get("metode_bayar") or "").lower()
     bayar = float(transaction_data.get("bayar") or 0.0)
     if metode == "tunai":

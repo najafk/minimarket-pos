@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "customers",
     "transactions",
     "transaction_items",
+    "transaction_payments",
     "debt_payments",
     "stock_movements",
     "held_carts",
@@ -25,6 +26,13 @@ EXPECTED_TABLES = {
     "return_items",
     "cashier_shifts",
     "cash_drawer_movements",
+    "suppliers",
+    "purchases",
+    "purchase_items",
+    "supplier_payments",
+    "product_batches",
+    "promos",
+    "audit_logs",
 }
 
 

@@ -259,38 +259,61 @@ def _compute_shift_metrics(
         else (int(shift_row["end_return_id"]) if shift_row["end_return_id"] is not None else None)
     )
 
-    trx_bound_sql = "id > ? AND id <= ?" if eff_end_trx is not None else "id > ?"
+    trx_bound_sql = "t.id > ? AND t.id <= ?" if eff_end_trx is not None else "t.id > ?"
     trx_bound_params = (start_trx, eff_end_trx) if eff_end_trx is not None else (start_trx,)
 
     trx_stats = conn.execute(
         f"""
         SELECT
             COUNT(*) AS jumlah_transaksi,
-            COALESCE(SUM(total_harga), 0.0) AS gross_omzet,
+            COALESCE(SUM(t.total_harga), 0.0) AS gross_omzet,
             COALESCE(
-                SUM(CASE WHEN metode_bayar = 'tunai' THEN (bayar - kembalian) ELSE 0.0 END),
+                SUM(
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+                        THEN COALESCE((SELECT SUM(tp.jumlah) FROM transaction_payments tp WHERE tp.transaction_id = t.id AND tp.metode = 'tunai'), 0.0)
+                        WHEN t.metode_bayar = 'tunai' THEN (t.bayar - t.kembalian)
+                        ELSE 0.0
+                    END
+                ),
                 0.0
             ) AS tunai_penjualan,
             COALESCE(
-                SUM(CASE WHEN metode_bayar = 'qris' THEN total_harga ELSE 0.0 END),
+                SUM(
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+                        THEN COALESCE((SELECT SUM(tp.jumlah) FROM transaction_payments tp WHERE tp.transaction_id = t.id AND tp.metode = 'qris'), 0.0)
+                        WHEN t.metode_bayar = 'qris' THEN t.total_harga
+                        ELSE 0.0
+                    END
+                ),
                 0.0
             ) AS qris_penjualan,
             COALESCE(
-                SUM(CASE WHEN metode_bayar = 'bon' THEN (bayar - kembalian) ELSE 0.0 END),
+                SUM(
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+                        THEN 0.0
+                        WHEN t.metode_bayar = 'bon' THEN (t.bayar - t.kembalian)
+                        ELSE 0.0
+                    END
+                ),
                 0.0
             ) AS dp_bon_tunai,
             COALESCE(
                 SUM(
                     CASE
-                        WHEN metode_bayar = 'bon' AND total_harga > (bayar - kembalian)
-                        THEN total_harga - (bayar - kembalian)
+                        WHEN EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+                        THEN COALESCE((SELECT SUM(tp.jumlah) FROM transaction_payments tp WHERE tp.transaction_id = t.id AND tp.metode = 'bon'), 0.0)
+                        WHEN t.metode_bayar = 'bon' AND t.total_harga > (t.bayar - t.kembalian)
+                        THEN t.total_harga - (t.bayar - t.kembalian)
                         ELSE 0.0
                     END
                 ),
                 0.0
             ) AS total_bon_baru
-        FROM transactions
-        WHERE COALESCE(is_void, 0) = 0 AND {trx_bound_sql};
+        FROM transactions t
+        WHERE COALESCE(t.is_void, 0) = 0 AND {trx_bound_sql};
         """,
         trx_bound_params,
     ).fetchone()
@@ -298,8 +321,8 @@ def _compute_shift_metrics(
     void_count = int(
         conn.execute(
             f"""
-            SELECT COUNT(*) AS cnt FROM transactions
-            WHERE COALESCE(is_void, 0) = 1 AND {trx_bound_sql};
+            SELECT COUNT(*) AS cnt FROM transactions t
+            WHERE COALESCE(t.is_void, 0) = 1 AND {trx_bound_sql};
             """,
             trx_bound_params,
         ).fetchone()["cnt"]

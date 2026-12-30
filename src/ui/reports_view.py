@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from src import database
-from src.models import report_repo, transaction_repo
+from src.models import audit_repo, report_repo, transaction_repo
+from src.services import config_service, report_export_service
 from src.ui.return_dialogs import (
     ReturnItemsDialog,
     VoidTransactionDialog,
@@ -53,8 +54,7 @@ class _MetricCard(QFrame):
         super().__init__(parent)
         self.setObjectName("Card")
         self.setStyleSheet(
-            f"QFrame#Card {{ background-color: #FFFFFF; border: 1px solid #CBD5E1; "
-            f"border-left: 5px solid {accent_color}; border-radius: 6px; }}"
+            f"QFrame#Card {{ border-left: 5px solid {accent_color}; }}"
         )
 
         layout = QVBoxLayout(self)
@@ -62,17 +62,16 @@ class _MetricCard(QFrame):
         layout.setSpacing(4)
 
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #475569;"
-        )
+        self.title_label.setObjectName("MutedLabel")
+        self.title_label.setStyleSheet("font-size: 11px; font-weight: 800;")
 
         self.value_label = QLabel("Rp 0")
         self.value_label.setStyleSheet(
-            "font-size: 19px; font-weight: 800; color: #0F172A;"
+            "font-family: 'Consolas', monospace; font-size: 19px; font-weight: 800; background: transparent;"
         )
 
         self.sub_label = QLabel("")
-        self.sub_label.setStyleSheet("font-size: 11px; color: #64748B;")
+        self.sub_label.setObjectName("MutedLabel")
         self.sub_label.setWordWrap(True)
 
         layout.addWidget(self.title_label)
@@ -85,7 +84,7 @@ class _MetricCard(QFrame):
 
 
 class ReportsView(QWidget):
-    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Produk Terlaris, Riwayat Nota, Retur/Void, & Backup."""
+    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Ekspor Excel/PDF, Audit Log, & Backup."""
 
     reprint_transaction_requested = Signal(dict)
     transactions_changed = Signal()
@@ -110,22 +109,37 @@ class ReportsView(QWidget):
         # === Header ===
         header_row = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("Laporan Penjualan, Retur/Void & Backup Database")
+        title = QLabel("Laporan Penjualan, Ekspor Excel/PDF, Audit Log & Backup")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
             "Ringkasan omzet bersih, estimasi laba kotor berbasis snapshot HPP, "
-            "kas masuk vs piutang baru, produk terlaris, riwayat nota/retur/void, dan backup 1-klik."
+            "ekspor Excel (.xlsx) & PDF siap kirim, riwayat nota/retur/audit, dan backup 1-klik."
         )
         subtitle.setObjectName("MutedLabel")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header_row.addLayout(title_box, 1)
 
-        self.backup_btn = QPushButton("Backup Database Sekarang")
+        self.export_excel_btn = QPushButton("Ekspor Excel (.xlsx)")
+        self.export_excel_btn.setObjectName("SuccessButton")
+        self.export_excel_btn.setMinimumHeight(34)
+        self.export_excel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_excel_btn.clicked.connect(self._handle_export_excel)
+
+        self.export_pdf_btn = QPushButton("Ekspor PDF")
+        self.export_pdf_btn.setObjectName("PrimaryButton")
+        self.export_pdf_btn.setMinimumHeight(34)
+        self.export_pdf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_pdf_btn.clicked.connect(self._handle_export_pdf)
+
+        self.backup_btn = QPushButton("Backup Database")
         self.backup_btn.setObjectName("WarningButton")
-        self.backup_btn.setMinimumHeight(36)
+        self.backup_btn.setMinimumHeight(34)
         self.backup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.backup_btn.clicked.connect(self._handle_backup_database)
+
+        header_row.addWidget(self.export_excel_btn)
+        header_row.addWidget(self.export_pdf_btn)
         header_row.addWidget(self.backup_btn)
         layout.addLayout(header_row)
 
@@ -322,9 +336,31 @@ class ReportsView(QWidget):
             self.returns_table.setColumnWidth(col, w)
         ret_layout.addWidget(self.returns_table, 1)
 
+        # Tab 4: Audit Log Keamanan (v1.5.9)
+        audit_tab = QWidget()
+        audit_layout = QVBoxLayout(audit_tab)
+        audit_layout.setContentsMargins(10, 10, 10, 10)
+        self.audit_table = QTableWidget(0, 5)
+        self.audit_table.setHorizontalHeaderLabels(
+            ["Waktu", "Operator", "Aksi", "Entitas", "Detail Aktivitas"]
+        )
+        self.audit_table.setAlternatingRowColors(True)
+        self.audit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.audit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.audit_table.verticalHeader().setVisible(False)
+        self.audit_table.verticalHeader().setDefaultSectionSize(28)
+        self.audit_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 138), (1, 105), (2, 145), (3, 100)):
+            self.audit_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive
+            )
+            self.audit_table.setColumnWidth(col, w)
+        audit_layout.addWidget(self.audit_table, 1)
+
         self.tabs.addTab(top_tab, "Produk Terlaris")
         self.tabs.addTab(trx_tab, "Riwayat Transaksi (0)")
         self.tabs.addTab(ret_tab, "Riwayat Retur & Void (0)")
+        self.tabs.addTab(audit_tab, "Audit Log Keamanan (0)")
         layout.addWidget(self.tabs, 1)
 
         self.db_info_label = QLabel(f"Lokasi Database Aktif: {database.DB_PATH}")
@@ -351,7 +387,7 @@ class ReportsView(QWidget):
         self.refresh_data()
 
     def refresh_data(self) -> None:
-        """Memuat ulang ringkasan penjualan, produk terlaris, riwayat nota, & riwayat retur/void."""
+        """Memuat ulang ringkasan penjualan, produk terlaris, riwayat nota, retur/void, & audit log."""
         self.db_info_label.setText(f"Lokasi Database Aktif: {database.DB_PATH}")
         start_str = self.start_date_edit.date().toString("yyyy-MM-dd")
         end_str = self.end_date_edit.date().toString("yyyy-MM-dd")
@@ -369,6 +405,7 @@ class ReportsView(QWidget):
             top_products = report_repo.get_top_products(start_str, end_str, limit=15)
             transactions = report_repo.list_transactions(start_str, end_str, limit=200)
             returns_rows = transaction_repo.list_returns(start_str, end_str, limit=200)
+            self._load_audit_table()
         except Exception as exc:  # pragma: no cover
             QMessageBox.critical(self, "Gagal Memuat Laporan", str(exc))
             return
@@ -630,4 +667,81 @@ class ReportsView(QWidget):
             self,
             "Backup Berhasil",
             f"Database berhasil di-backup ke:\n{saved_path}\nUkuran file: {size_kb:.1f} KB",
+        )
+
+    def _load_audit_table(self) -> None:
+        logs = audit_repo.list_audit_logs(limit=200)
+        self.tabs.setTabText(3, f"Audit Log Keamanan ({len(logs)})")
+        self.audit_table.setUpdatesEnabled(False)
+        try:
+            self.audit_table.setRowCount(len(logs))
+            for r, row in enumerate(logs):
+                vals = (
+                    str(row.get("created_at") or "-"),
+                    str(row.get("username") or "-"),
+                    str(row.get("aksi") or "-"),
+                    str(row.get("entitas") or "-"),
+                    str(row.get("detail") or "-"),
+                )
+                for c, txt in enumerate(vals):
+                    self.audit_table.setItem(r, c, QTableWidgetItem(txt))
+        finally:
+            self.audit_table.setUpdatesEnabled(True)
+
+    def _handle_export_excel(self) -> None:
+        start_str = self.start_date_edit.date().toString("yyyy-MM-dd")
+        end_str = self.end_date_edit.date().toString("yyyy-MM-dd")
+        default_file = str(Path.home() / f"laporan_kasir_{start_str}_sd_{end_str}.xlsx")
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Ekspor Laporan ke Excel (.xlsx)",
+            default_file,
+            "Excel Workbook (*.xlsx)",
+        )
+        if not target:
+            return
+        if not target.lower().endswith(".xlsx"):
+            target += ".xlsx"
+        cfg = config_service.load_config()
+        store_name = str((cfg.get("store_info") or {}).get("nama") or "MINIMARKET")
+        try:
+            res = report_export_service.export_sales_report_excel(
+                start_str, end_str, target, store_name=store_name
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor Excel Gagal", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Ekspor Excel Berhasil",
+            f"Laporan lengkap (4 sheet) disimpan ke:\n{res['file_path']}",
+        )
+
+    def _handle_export_pdf(self) -> None:
+        start_str = self.start_date_edit.date().toString("yyyy-MM-dd")
+        end_str = self.end_date_edit.date().toString("yyyy-MM-dd")
+        default_file = str(Path.home() / f"laporan_kasir_{start_str}_sd_{end_str}.pdf")
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Ekspor Laporan ke PDF",
+            default_file,
+            "PDF Files (*.pdf)",
+        )
+        if not target:
+            return
+        if not target.lower().endswith(".pdf"):
+            target += ".pdf"
+        cfg = config_service.load_config()
+        store_name = str((cfg.get("store_info") or {}).get("nama") or "MINIMARKET")
+        try:
+            res = report_export_service.export_sales_report_pdf(
+                start_str, end_str, target, store_name=store_name
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Ekspor PDF Gagal", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Ekspor PDF Berhasil",
+            f"Laporan PDF siap kirim disimpan ke:\n{res['file_path']}",
         )

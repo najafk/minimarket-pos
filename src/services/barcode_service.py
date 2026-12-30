@@ -368,3 +368,50 @@ def generate_missing_barcodes(
         "updated_count": len(updated_products),
         "updated_products": updated_products,
     }
+
+
+def parse_scale_barcode(code: str) -> Optional[dict]:
+    """Mengurai stiker barcode timbangan digital 13-digit (prefiks 21–29 berat gram, prefiks 20 harga).
+
+    Format standar minimarket/supermarket (13 digit):
+      - Digit 0..1  : Prefiks timbangan ('21'..'29' = berat dalam gram, '20' = harga total Rp)
+      - Digit 2..6  : Kode PLU barang (5 digit, mis. '00123' atau cocok dengan barcode produk)
+      - Digit 7..11 : Nilai 5 digit (gram -> /1000 = kg, atau nominal harga Rp)
+      - Digit 12    : Digit cek EAN-13
+    Catatan: Prefiks '200' milik generator internal EAN-13 kita tidak dianggap timbangan jika
+    barcode tepat ditemukan di tabel products/product_units (POS selalu cek exact match lebih dulu).
+    """
+    if not isinstance(code, str):
+        return None
+    cleaned = code.strip()
+    if len(cleaned) != 13 or not cleaned.isdigit():
+        return None
+    prefix2 = cleaned[:2]
+    if prefix2 not in ("20", "21", "22", "23", "24", "25", "26", "27", "28", "29"):
+        return None
+    if not is_valid_ean13(cleaned):
+        return None
+
+    plu_raw = cleaned[2:7]
+    plu_trimmed = plu_raw.lstrip("0") or "0"
+    val_raw = int(cleaned[7:12])
+    if val_raw <= 0:
+        return None
+
+    if prefix2 == "20":
+        return {
+            "mode": "price",
+            "prefix": prefix2,
+            "plu": plu_raw,
+            "plu_short": plu_trimmed,
+            "price_rp": float(val_raw),
+            "weight_kg": None,
+        }
+    return {
+        "mode": "weight",
+        "prefix": prefix2,
+        "plu": plu_raw,
+        "plu_short": plu_trimmed,
+        "weight_kg": round(val_raw / 1000.0, 3),
+        "price_rp": None,
+    }

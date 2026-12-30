@@ -2,12 +2,13 @@
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.models import product_repo
+from src.models import audit_repo, inventory_repo, product_repo
 from src.ui.pos_dialogs import SearchProductDialog
 from src.ui.styles import (
     COLOR_MOVE_KELUAR_FG,
@@ -34,6 +35,8 @@ from src.ui.styles import (
     COLOR_MOVE_RUSAK_FG,
     COLOR_STOCK_LOW_BG,
     COLOR_STOCK_LOW_FG,
+    COLOR_STOCK_OK_BG,
+    COLOR_STOCK_OK_FG,
     COLOR_STOCK_OUT_BG,
     COLOR_STOCK_OUT_FG,
     format_qty,
@@ -46,7 +49,7 @@ _MAX_LOW_STOCK_ROWS = 200
 
 
 class StockView(QWidget):
-    """Halaman manajemen stok: restok supplier, opname, rusak, alert menipis, & riwayat mutasi."""
+    """Halaman manajemen stok: restok supplier, opname cepat, expired date, alert menipis, & riwayat mutasi."""
 
     stock_changed = Signal()
 
@@ -55,6 +58,8 @@ class StockView(QWidget):
         self.current_user = current_user
         self._products_cache: dict[int, dict] = {}
         self._low_stock_rows: list[dict] = []
+        self._expired_rows: list[dict] = []
+        self._opname_items: list[dict] = []
         self._build_ui()
         self.refresh_data()
 
@@ -267,6 +272,8 @@ class StockView(QWidget):
 
         self.tabs.addTab(low_tab, "Alert Stok Menipis")
         self.tabs.addTab(history_tab, "Riwayat Mutasi Stok")
+        self.tabs.addTab(self._build_expired_tab(), "Expired Date (Kadaluwarsa)")
+        self.tabs.addTab(self._build_opname_tab(), "Stok Opname Cepat")
         layout.addWidget(self.tabs, 1)
 
     @staticmethod
@@ -287,7 +294,7 @@ class StockView(QWidget):
         self.product_combo.setCurrentIndex(idx)
 
     def refresh_data(self) -> None:
-        """Memuat ulang daftar produk (dibatasi agar cepat), alert stok menipis, dan riwayat mutasi."""
+        """Memuat ulang daftar produk (dibatasi agar cepat), alert stok, expired date, dan riwayat mutasi."""
         selected_pid = self.product_combo.currentData()
         products = product_repo.list_products(active_only=True, limit=_MAX_COMBO_PRODUCTS)
         self._products_cache = {int(p["id"]): p for p in products}
@@ -312,6 +319,7 @@ class StockView(QWidget):
         self._on_tipe_changed()
         self._load_low_stock_table()
         self._load_history_table()
+        self._load_expired_table()
 
     def _current_product(self) -> Optional[dict]:
         pid = self.product_combo.currentData()
@@ -675,3 +683,372 @@ class StockView(QWidget):
                     item.setFont(bold_font)
                 self.history_table.setItem(idx, col_idx, item)
             self.history_table.setRowHeight(idx, 32)
+
+    # =========================================================================
+    # Tab 3: Pelacakan Tanggal Kedaluwarsa / Expired Date (v1.5.6)
+    # =========================================================================
+    def _build_expired_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setContentsMargins(10, 10, 10, 10)
+        vbox.setSpacing(8)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.exp_filter_combo = QComboBox()
+        self.exp_filter_combo.addItem("Akan Expired ≤ 30 Hari", 30)
+        self.exp_filter_combo.addItem("Kritis ≤ 7 Hari", 7)
+        self.exp_filter_combo.addItem("Sudah Kedaluwarsa", -1)
+        self.exp_filter_combo.addItem("Semua Batch", None)
+        self.exp_filter_combo.currentIndexChanged.connect(self._load_expired_table)
+
+        self.exp_date_input = QDateEdit(QDate.currentDate().addDays(30))
+        self.exp_date_input.setCalendarPopup(True)
+        self.exp_date_input.setDisplayFormat("yyyy-MM-dd")
+
+        self.exp_qty_spin = FlexDoubleSpinBox()
+        self.exp_qty_spin.setRange(0.001, 100_000.0)
+        self.exp_qty_spin.setDecimals(0)
+        self.exp_qty_spin.setValue(10.0)
+        self.exp_qty_spin.setFixedWidth(85)
+
+        self.exp_batch_input = QLineEdit()
+        self.exp_batch_input.setPlaceholderText("Kode batch (opsional)")
+        self.exp_batch_input.setFixedWidth(130)
+
+        self.add_batch_btn = QPushButton("+ Catat Expired Produk Terpilih")
+        self.add_batch_btn.setObjectName("PrimaryButton")
+        self.add_batch_btn.clicked.connect(self._handle_add_batch)
+
+        self.del_batch_btn = QPushButton("Hapus Batch")
+        self.del_batch_btn.setObjectName("DangerButton")
+        self.del_batch_btn.clicked.connect(self._handle_delete_batch)
+
+        bar.addWidget(QLabel("Filter:"))
+        bar.addWidget(self.exp_filter_combo)
+        bar.addStretch(1)
+        bar.addWidget(QLabel("Tgl Exp:"))
+        bar.addWidget(self.exp_date_input)
+        bar.addWidget(QLabel("Qty:"))
+        bar.addWidget(self.exp_qty_spin)
+        bar.addWidget(self.exp_batch_input)
+        bar.addWidget(self.add_batch_btn)
+        bar.addWidget(self.del_batch_btn)
+        vbox.addLayout(bar)
+
+        self.expired_table = QTableWidget(0, 7)
+        self.expired_table.setHorizontalHeaderLabels(
+            ["Barcode", "Nama Produk", "Batch", "Tgl Kedaluwarsa", "Sisa Hari", "Qty Batch", "Status"]
+        )
+        self.expired_table.setAlternatingRowColors(True)
+        self.expired_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.expired_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.expired_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.expired_table.verticalHeader().setVisible(False)
+        self.expired_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 115), (2, 100), (3, 110), (4, 80), (5, 85), (6, 125)):
+            self.expired_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive
+            )
+            self.expired_table.setColumnWidth(col, w)
+        vbox.addWidget(self.expired_table, 1)
+        return tab
+
+    def _load_expired_table(self) -> None:
+        summary = inventory_repo.get_expiring_summary(days=30)
+        self.tabs.setTabText(2, f"Expired Date ({summary['total_alert']})")
+        days_opt = self.exp_filter_combo.currentData()
+        rows = inventory_repo.list_expiring_batches(within_days=days_opt)
+        self._expired_rows = rows
+        bold = QFont()
+        bold.setBold(True)
+
+        self.expired_table.setUpdatesEnabled(False)
+        try:
+            self.expired_table.setRowCount(len(rows))
+            for r, b in enumerate(rows):
+                days_left = int(b["days_left"])
+                vals = (
+                    b.get("barcode") or "-",
+                    b["produk_nama"],
+                    b.get("batch_code") or "-",
+                    b["expired_date"],
+                    f"{days_left} hari" if days_left >= 0 else f"Lewat {abs(days_left)} hr",
+                    f"{format_qty(b['qty'], b['is_curah'])} {b['satuan']}",
+                    b["status_expired"],
+                )
+                for c, txt in enumerate(vals):
+                    cell = QTableWidgetItem(txt)
+                    if c in (3, 4, 6):
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    elif c == 5:
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    if days_left <= 7:
+                        cell.setBackground(QColor(COLOR_STOCK_OUT_BG))
+                        cell.setForeground(QColor(COLOR_STOCK_OUT_FG))
+                        if c in (4, 6):
+                            cell.setFont(bold)
+                    elif days_left <= 30:
+                        cell.setBackground(QColor(COLOR_STOCK_LOW_BG))
+                        cell.setForeground(QColor(COLOR_STOCK_LOW_FG))
+                    elif c == 6:
+                        cell.setForeground(QColor(COLOR_STOCK_OK_FG))
+                    self.expired_table.setItem(r, c, cell)
+        finally:
+            self.expired_table.setUpdatesEnabled(True)
+
+    def _handle_add_batch(self) -> None:
+        prod = self._current_product()
+        if prod is None:
+            QMessageBox.warning(self, "Pilih Produk", "Pilih produk pada form bagian atas terlebih dahulu.")
+            return
+        try:
+            inventory_repo.add_product_batch(
+                product_id=int(prod["id"]),
+                expired_date=self.exp_date_input.date().toString("yyyy-MM-dd"),
+                qty=float(self.exp_qty_spin.value()),
+                batch_code=self.exp_batch_input.text().strip(),
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validasi Batch", str(exc))
+            return
+        self.exp_batch_input.clear()
+        self._load_expired_table()
+        self.stock_changed.emit()
+
+    def _handle_delete_batch(self) -> None:
+        row = self.expired_table.currentRow()
+        if not (0 <= row < len(self._expired_rows)):
+            return
+        batch = self._expired_rows[row]
+        inventory_repo.delete_product_batch(int(batch["id"]))
+        self._load_expired_table()
+        self.stock_changed.emit()
+
+    # =========================================================================
+    # Tab 4: Mode Stok Opname Cepat Massal (v1.5.6)
+    # =========================================================================
+    def _build_opname_tab(self) -> QWidget:
+        tab = QWidget()
+        vbox = QVBoxLayout(tab)
+        vbox.setContentsMargins(10, 10, 10, 10)
+        vbox.setSpacing(8)
+
+        scan_row = QHBoxLayout()
+        self.opname_scan_input = QLineEdit()
+        self.opname_scan_input.setPlaceholderText(
+            "Scan barcode barang beruntun untuk menghitung stok fisik (+1 tiap scan), lalu tekan Enter..."
+        )
+        self.opname_scan_input.returnPressed.connect(self._handle_opname_scan)
+
+        self.opname_pick_btn = QPushButton("+ Tambah Barang")
+        self.opname_pick_btn.clicked.connect(self._handle_opname_pick)
+
+        self.opname_clear_btn = QPushButton("Reset Daftar")
+        self.opname_clear_btn.setObjectName("DangerButton")
+        self.opname_clear_btn.clicked.connect(self._handle_opname_clear)
+
+        scan_row.addWidget(self.opname_scan_input, 1)
+        scan_row.addWidget(self.opname_pick_btn)
+        scan_row.addWidget(self.opname_clear_btn)
+        vbox.addLayout(scan_row)
+
+        self.opname_table = QTableWidget(0, 7)
+        self.opname_table.setHorizontalHeaderLabels(
+            ["Barcode", "Nama Produk", "Stok Sistem", "Stok Fisik (Edit)", "Selisih Qty", "Selisih Nilai (HPP)", "Aksi"]
+        )
+        self.opname_table.setAlternatingRowColors(True)
+        self.opname_table.verticalHeader().setVisible(False)
+        self.opname_table.verticalHeader().setDefaultSectionSize(34)
+        self.opname_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 115), (2, 90), (3, 110), (4, 90), (5, 125), (6, 65)):
+            self.opname_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive
+            )
+            self.opname_table.setColumnWidth(col, w)
+        vbox.addWidget(self.opname_table, 1)
+
+        foot = QHBoxLayout()
+        self.opname_summary_label = QLabel("Scan atau tambahkan barang untuk memulai stok opname.")
+        self.opname_summary_label.setStyleSheet("font-weight: 700;")
+
+        self.opname_apply_btn = QPushButton("Terapkan Semua Opname (1-Klik)")
+        self.opname_apply_btn.setObjectName("SuccessButton")
+        self.opname_apply_btn.setMinimumHeight(34)
+        self.opname_apply_btn.setEnabled(False)
+        self.opname_apply_btn.clicked.connect(self._handle_apply_opname)
+
+        foot.addWidget(self.opname_summary_label, 1)
+        foot.addWidget(self.opname_apply_btn)
+        vbox.addLayout(foot)
+        return tab
+
+    def _handle_opname_scan(self) -> None:
+        kw = self.opname_scan_input.text().strip()
+        self.opname_scan_input.clear()
+        if not kw:
+            return
+        prod = product_repo.get_by_barcode(kw, active_only=True)
+        if prod is None:
+            matches = product_repo.search_products(kw, active_only=True, limit=1)
+            prod = matches[0] if matches else None
+        if prod is None:
+            QMessageBox.information(self, "Tidak Ditemukan", f"Produk '{kw}' tidak ditemukan.")
+            return
+        matched_u = prod.get("matched_unit")
+        inc = float(matched_u["konversi"]) if matched_u is not None else 1.0
+        self._add_or_increment_opname(prod, inc_qty=inc)
+
+    def _handle_opname_pick(self) -> None:
+        dlg = SearchProductDialog(initial_keyword="", parent=self, allow_out_of_stock=True)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_product is not None:
+            self._add_or_increment_opname(dlg.selected_product, inc_qty=None)
+
+    def _add_or_increment_opname(self, prod: dict, inc_qty: Optional[float]) -> None:
+        pid = int(prod["id"])
+        for it in self._opname_items:
+            if int(it["product_id"]) == pid:
+                if inc_qty is not None:
+                    it["stok_fisik"] = round(float(it["stok_fisik"]) + inc_qty, 3)
+                self._render_opname_table()
+                return
+        fresh = product_repo.get_product(pid)
+        if fresh is None:
+            return
+        start_fisik = float(inc_qty) if inc_qty is not None else float(fresh["stok"])
+        self._opname_items.append(
+            {
+                "product_id": pid,
+                "barcode": fresh.get("barcode") or "-",
+                "nama": fresh["nama"],
+                "satuan": fresh["satuan"],
+                "is_curah": int(fresh["is_curah"]),
+                "harga_beli": float(fresh["harga_beli"]),
+                "stok_sistem": float(fresh["stok"]),
+                "stok_fisik": start_fisik,
+            }
+        )
+        self._render_opname_table()
+
+    def _render_opname_table(self) -> None:
+        self.opname_table.setUpdatesEnabled(False)
+        try:
+            self.opname_table.setRowCount(len(self._opname_items))
+            for r, it in enumerate(self._opname_items):
+                self.opname_table.setItem(r, 0, QTableWidgetItem(str(it["barcode"])))
+                self.opname_table.setItem(r, 1, QTableWidgetItem(str(it["nama"])))
+                sys_cell = QTableWidgetItem(
+                    f"{format_qty(it['stok_sistem'], it['is_curah'])} {it['satuan']}"
+                )
+                sys_cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.opname_table.setItem(r, 2, sys_cell)
+
+                spin = FlexDoubleSpinBox()
+                spin.setRange(0.0, 1_000_000.0)
+                spin.setDecimals(3 if it["is_curah"] else 0)
+                spin.setValue(float(it["stok_fisik"]))
+                spin.valueChanged.connect(lambda v, row=r: self._on_opname_qty_changed(row, v))
+                self.opname_table.setCellWidget(r, 3, spin)
+
+                self._update_opname_diff_cells(r)
+
+                del_btn = QPushButton("Hapus")
+                del_btn.setObjectName("DangerButton")
+                del_btn.clicked.connect(lambda _c=False, row=r: self._remove_opname_row(row))
+                self.opname_table.setCellWidget(r, 6, del_btn)
+        finally:
+            self.opname_table.setUpdatesEnabled(True)
+        self._update_opname_summary()
+
+    def _update_opname_diff_cells(self, row: int) -> None:
+        it = self._opname_items[row]
+        diff_q = round(float(it["stok_fisik"]) - float(it["stok_sistem"]), 4)
+        diff_val = round(diff_q * float(it["harga_beli"]), 2)
+        prefix = "+" if diff_q > 0 else ""
+        q_cell = QTableWidgetItem(f"{prefix}{format_qty(diff_q, it['is_curah'])}")
+        q_cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        v_cell = QTableWidgetItem(
+            f"+{format_rupiah(diff_val)}" if diff_val > 0 else format_rupiah(diff_val)
+        )
+        v_cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if diff_q < 0:
+            q_cell.setForeground(QColor(COLOR_STOCK_OUT_FG))
+            v_cell.setForeground(QColor(COLOR_STOCK_OUT_FG))
+        elif diff_q > 0:
+            q_cell.setForeground(QColor(COLOR_STOCK_OK_FG))
+            v_cell.setForeground(QColor(COLOR_STOCK_OK_FG))
+        self.opname_table.setItem(row, 4, q_cell)
+        self.opname_table.setItem(row, 5, v_cell)
+
+    def _on_opname_qty_changed(self, row: int, val: float) -> None:
+        if 0 <= row < len(self._opname_items):
+            self._opname_items[row]["stok_fisik"] = float(val)
+            self._update_opname_diff_cells(row)
+            self._update_opname_summary()
+
+    def _remove_opname_row(self, row: int) -> None:
+        if 0 <= row < len(self._opname_items):
+            self._opname_items.pop(row)
+            self._render_opname_table()
+
+    def _handle_opname_clear(self) -> None:
+        self._opname_items.clear()
+        self._render_opname_table()
+
+    def _update_opname_summary(self) -> None:
+        n = len(self._opname_items)
+        self.opname_apply_btn.setEnabled(n > 0)
+        if n == 0:
+            self.opname_summary_label.setText("Scan atau tambahkan barang untuk memulai stok opname.")
+            return
+        changed = sum(
+            1 for it in self._opname_items
+            if abs(float(it["stok_fisik"]) - float(it["stok_sistem"])) > 1e-9
+        )
+        total_val = sum(
+            round((float(it["stok_fisik"]) - float(it["stok_sistem"])) * float(it["harga_beli"]), 2)
+            for it in self._opname_items
+        )
+        sign = "+" if total_val > 0 else ""
+        self.opname_summary_label.setText(
+            f"{n} barang dicek ({changed} ada selisih)  |  Total Selisih Nilai HPP: {sign}{format_rupiah(total_val)}"
+        )
+
+    def _handle_apply_opname(self) -> None:
+        if not self._opname_items:
+            return
+        try:
+            res = inventory_repo.apply_stock_opname(
+                opname_items=[
+                    {"product_id": it["product_id"], "stok_fisik": it["stok_fisik"]}
+                    for it in self._opname_items
+                ],
+                user_id=int(self.current_user["id"]),
+            )
+            audit_repo.log_action(
+                aksi="STOK_OPNAME_MASSAL",
+                entitas="products",
+                detail=(
+                    f"{res['adjusted_count']}/{res['total_checked']} barang disesuaikan, "
+                    f"selisih nilai HPP {format_rupiah(res['total_selisih_nilai'])}"
+                ),
+                user=self.current_user,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validasi Opname", str(exc))
+            return
+
+        self._opname_items.clear()
+        self._render_opname_table()
+        self.refresh_data()
+        self.stock_changed.emit()
+        QMessageBox.information(
+            self,
+            "Stok Opname Diterapkan",
+            (
+                f"Barang diperiksa: {res['total_checked']}\n"
+                f"Barang disesuaikan: {res['adjusted_count']}\n"
+                f"Total Selisih Nilai HPP: {format_rupiah(res['total_selisih_nilai'])}"
+            ),
+        )
+

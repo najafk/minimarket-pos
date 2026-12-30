@@ -758,6 +758,260 @@ def run_tests() -> None:
         lbl_dlg.close()
         print("[PASS] 14. Generator Barcode EAN-13/Code128 & Cetak Label Harga Rak PDF A4/58mm (v1.5.4) lulus")
 
+        # 15. Uji v1.5.5: Master Supplier, Pembelian Kulakan Multi-Satuan (Moving Average HPP), & Utang Tempo
+        from datetime import timedelta
+        from src.models import audit_repo, inventory_repo, promo_repo, purchase_repo
+        from src.services import backup_service, report_export_service
+        from src.ui.command_palette import CommandPaletteDialog
+        from src.ui.promo_dialog import PromoManagerDialog
+        from src.ui.toast import ToastNotification
+
+        sup = purchase_repo.create_supplier(
+            nama="PT Sumber Makmur Sembako",
+            sales_nama="Pak Budi",
+            no_hp="081234567890",
+            alamat="Jl. Raya Gudang No. 12",
+        )
+        assert sup["total_utang"] == 0.0
+
+        # Mie saat ini stok=137 pcs, HPP=2.400/pcs -> kulakan 1 dus (40 pcs) @ Rp 120.000 (= Rp 3.000/pcs)
+        # Moving Average HPP = (137*2400 + 40*3000) / 177 = 448.800 / 177 = 2535.59
+        po = purchase_repo.create_purchase(
+            supplier_id=sup["id"],
+            user_id=wizard.created_user["id"],
+            items=[
+                {
+                    "product_id": mie_multi["id"],
+                    "qty": 1.0,
+                    "harga_beli": 120_000.0,
+                    "unit_id": dus_unit_id,
+                }
+            ],
+            metode_bayar="tempo",
+            bayar=20_000.0,
+            jatuh_tempo=(date.today() + timedelta(days=14)).isoformat(),
+            hpp_mode="moving_average",
+            catatan="Kulakan mingguan",
+        )
+        assert po["total_harga"] == 120_000.0
+        assert po["sisa_utang"] == 100_000.0
+        assert po["status_bayar"] == "sebagian"
+
+        mie_after_po = product_repo.get_product(mie_multi["id"])
+        assert float(mie_after_po["stok"]) == 177.0
+        assert abs(float(mie_after_po["harga_beli"]) - 2535.59) < 0.05
+        assert float(purchase_repo.get_supplier(sup["id"])["total_utang"]) == 100_000.0
+
+        # Lunasi utang supplier
+        pay_sup = purchase_repo.record_supplier_payment(
+            supplier_id=sup["id"],
+            purchase_id=po["id"],
+            jumlah_bayar=100_000.0,
+            user_id=wizard.created_user["id"],
+            catatan="Transfer BCA lunas",
+        )
+        assert pay_sup["sisa_utang_supplier"] == 0.0
+        assert purchase_repo.get_purchase_detail(po["id"])["status_bayar"] == "lunas"
+        assert float(purchase_repo.get_supplier(sup["id"])["total_utang"]) == 0.0
+
+        win.switch_page("purchase")
+        assert win.purchase_view is not None
+        assert win.purchase_view.po_history_table.rowCount() >= 1
+        assert win.purchase_view.sup_table.rowCount() >= 1
+        print("[PASS] 15. Pembelian (Kulakan Multi-Satuan, Moving Average HPP, Utang Supplier & Pelunasan v1.5.5) lulus")
+
+        # 16. Uji v1.5.6: Tracking Expired Date & Stok Opname Cepat Massal
+        exp_near = (date.today() + timedelta(days=5)).isoformat()
+        exp_med = (date.today() + timedelta(days=25)).isoformat()
+        b1 = inventory_repo.add_product_batch(
+            product_id=mie_multi["id"], expired_date=exp_near, qty=10.0, batch_code="BATCH-A"
+        )
+        b2 = inventory_repo.add_product_batch(
+            product_id=kerupuk_updated["id"], expired_date=exp_med, qty=15.0, batch_code="BATCH-B"
+        )
+        assert b1["id"] > 0 and b2["id"] > 0
+
+        exp_sum = inventory_repo.get_expiring_summary(days=30)
+        assert exp_sum["critical_7d"] >= 1 and exp_sum["total_alert"] >= 2
+        exp_list = inventory_repo.list_expiring_batches(within_days=30)
+        assert len(exp_list) >= 2
+
+        # Stok Opname massal: kerupuk fisik 28 (sistem 30 -> selisih -2, HPP 1.500 -> selisih -3.000)
+        op_res = inventory_repo.apply_stock_opname(
+            opname_items=[{"product_id": kerupuk_updated["id"], "stok_fisik": 28.0}],
+            user_id=wizard.created_user["id"],
+            catatan="Opname Akhir Bulan",
+        )
+        assert op_res["adjusted_count"] == 1
+        assert op_res["details"][0]["selisih_qty"] == -2.0
+        assert op_res["total_selisih_nilai"] == -3000.0
+        assert float(product_repo.get_product(kerupuk_updated["id"])["stok"]) == 28.0
+
+        win.switch_page("stock")
+        assert win.stock_view.expired_table.rowCount() >= 2
+        print("[PASS] 16. Tracking Expired Date & Stok Opname Cepat Massal (v1.5.6) lulus")
+
+        # 17. Uji v1.5.7: Promo Periode (Diskon % + Bundling Beli 2 Gratis 1), Poin Member, & Ekspor Excel/PDF
+        p_pct = promo_repo.create_promo(
+            nama="Diskon Kerupuk 10%",
+            tipe="percent",
+            start_date=(date.today() - timedelta(days=1)).isoformat(),
+            end_date=(date.today() + timedelta(days=7)).isoformat(),
+            product_id=kerupuk_updated["id"],
+            min_qty=2.0,
+            discount_value=10.0,
+        )
+        p_bnd = promo_repo.create_promo(
+            nama="Kopi Beli 2 Gratis 1",
+            tipe="bundle",
+            start_date=(date.today() - timedelta(days=1)).isoformat(),
+            end_date=(date.today() + timedelta(days=7)).isoformat(),
+            product_id=kopi_now["id"],
+            min_qty=2.0,
+            free_qty=1.0,
+        )
+        assert p_pct["id"] > 0 and p_bnd["id"] > 0
+
+        promo_eval = promo_repo.evaluate_cart_promos(
+            [
+                {"product_id": kerupuk_updated["id"], "qty": 4.0, "harga_satuan": 2500.0, "subtotal": 10000.0},
+                {"product_id": kopi_now["id"], "qty": 3.0, "harga_satuan": 2000.0, "subtotal": 6000.0},
+            ]
+        )
+        # Kerupuk: 10% x 10.000 = 1.000; Kopi Beli 2 Gratis 1 dari 3 pcs -> 1 gratis = 2.000 -> total 3.000
+        assert promo_eval["total_promo_discount"] == 3000.0
+        assert len(promo_eval["applied_promos"]) == 2
+
+        # Poin Member: Belanja Rp 50.000 -> dapat 5 poin -> transaksi berikutnya tukar 5 poin = diskon Rp 500
+        trx_poin_1 = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kerupuk_updated["id"], "qty": 20.0}],  # 20 x 2500 = 50.000
+            metode_bayar="tunai",
+            bayar=50_000.0,
+            customer_id=cust["id"],
+            poin_enabled=True,
+            poin_rupiah_per_poin=10_000.0,
+            poin_nilai_per_poin=100.0,
+        )
+        assert trx_poin_1["poin_earned"] == 5
+        assert int(customer_repo.get_customer(cust["id"])["poin"]) >= 5
+
+        trx_poin_2 = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kopi_now["id"], "qty": 2.0}],  # 4.000 - 500 poin = 3.500
+            metode_bayar="tunai",
+            bayar=5_000.0,
+            customer_id=cust["id"],
+            poin_redeemed=5,
+            poin_enabled=True,
+            poin_rupiah_per_poin=10_000.0,
+            poin_nilai_per_poin=100.0,
+        )
+        assert trx_poin_2["poin_redeemed"] == 5
+        assert trx_poin_2["poin_discount"] == 500.0
+        assert trx_poin_2["total_harga"] == 3500.0
+        assert trx_poin_2["kembalian"] == 1500.0
+
+        # Ekspor Laporan Excel (.xlsx 4 sheet) & PDF A4 300 DPI
+        xlsx_path = TEST_DIR / "laporan_penjualan_v160.xlsx"
+        pdf_rep_path = TEST_DIR / "laporan_penjualan_v160.pdf"
+        report_export_service.export_sales_report_excel(today_str, today_str, xlsx_path)
+        report_export_service.export_sales_report_pdf(today_str, today_str, pdf_rep_path)
+        assert xlsx_path.exists() and xlsx_path.stat().st_size > 3000
+        assert pdf_rep_path.exists() and pdf_rep_path.read_bytes().startswith(b"%PDF-")
+
+        promo_dlg = PromoManagerDialog()
+        assert promo_dlg.table.rowCount() >= 2
+        promo_dlg.close()
+        print("[PASS] 17. Promo Otomatis (% & Bundling), Poin Member (Earn & Redeem), & Ekspor Laporan Excel/PDF (v1.5.7) lulus")
+
+        # 18. Uji v1.5.8–v1.6.0: Split Payment, Barcode Timbangan, Dual Monitor, Auto-Backup, Audit Log, 3 Tema, Grafik, & Ctrl+K
+        # A. Barcode timbangan digital (prefix 21, PLU 00123, berat 01250 = 1.250 kg)
+        scale_base = "210012301250"
+        scale_code = scale_base + barcode_service.compute_ean13_check_digit(scale_base)
+        parsed_scale = barcode_service.parse_scale_barcode(scale_code)
+        assert parsed_scale is not None
+        assert parsed_scale["plu"] == "00123"
+        assert abs(parsed_scale["weight_kg"] - 1.250) < 1e-6
+
+        # B. Split Payment (Tunai Rp 20.000 + QRIS Rp 12.000 = Rp 32.000) & cek rekonsiliasi Shift + Struk
+        sh_split = shift_repo.open_shift(user_id=wizard.created_user["id"], modal_awal=100_000.0)
+        trx_split = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": mie_multi["id"], "qty": 10.0}],  # 10 x 3200 = 32.000
+            metode_bayar="tunai",
+            split_payments=[
+                {"metode": "tunai", "jumlah": 20_000.0},
+                {"metode": "qris", "jumlah": 12_000.0},
+            ],
+        )
+        assert trx_split["is_split"] == 1
+        assert len(trx_split["payments"]) == 2
+        assert printer_service.should_open_drawer_for_transaction(
+            trx_split, drawer_mode="print_and_drawer", trigger="cash_only"
+        ) is True
+
+        split_receipt = printer_service.format_receipt_text(trx_split, trx_split["items"], paper_width=58)
+        assert "SPLIT (GABUNGAN)" in split_receipt
+        assert "Tunai" in split_receipt and "QRIS" in split_receipt
+
+        sh_split_summary = shift_repo.calculate_shift_summary(sh_split["id"])
+        assert sh_split_summary["total_tunai_sistem"] == 20_000.0
+        assert sh_split_summary["total_qris_sistem"] == 12_000.0
+        shift_repo.close_shift(sh_split["id"], uang_fisik_akhir=120_000.0)
+
+        # C. Auto-Backup & Rotasi Otomatis (keep=2)
+        bkp_dir = TEST_DIR / "auto_backups"
+        bkp_cfg = {"auto_backup_enabled": True, "auto_backup_dir": str(bkp_dir), "auto_backup_keep": 2}
+        for _ in range(3):
+            bkp_res = backup_service.run_auto_backup(bkp_cfg, force=True)
+            assert bkp_res["skipped"] is False
+        assert len(list(bkp_dir.glob("auto_backup_*.db"))) == 2
+
+        # D. Audit Log Keamanan
+        log_id = audit_repo.log_action(
+            aksi="TEST_AUDIT",
+            entitas="system",
+            detail="Verifikasi audit log v1.5.9",
+            user=wizard.created_user,
+        )
+        assert log_id is not None and log_id > 0
+        logs = audit_repo.list_audit_logs(limit=20)
+        assert any(l["aksi"] == "TEST_AUDIT" for l in logs)
+
+        # E. UI v1.6.0: 3 Tema, Touch Mode, Grafik Dashboard Offline, Layar Pembeli, Toast, & Ctrl+K Palette
+        win.show()
+        win.switch_page("home")
+        for theme_key in ("clean_retail", "dark_pos", "classic_pro", "clean_retail"):
+            win.apply_theme(theme_key, save=False)
+            app.processEvents()
+        win.switch_page("pos")
+        win.btn_touch_mode.setChecked(True)
+        win._toggle_touch_mode(True)
+        app.processEvents()
+        assert win.pos_view.touch_numpad_frame.isVisible() is True
+
+        win.btn_customer_display.setChecked(True)
+        win._toggle_customer_display(True)
+        assert win.customer_display is not None and win.customer_display.isVisible()
+        win.customer_display.update_cart(
+            items=[{"nama": "Mie Goreng", "qty": 2, "satuan": "pcs", "is_curah": 0, "harga_satuan": 3200, "subtotal": 6400}],
+            grand_total=6400.0,
+            metode_bayar="qris",
+        )
+        assert "6.400" in win.customer_display.grand_total_label.text()
+        win.customer_display.show_thank_you(trx_split)
+        win.customer_display.close()
+
+        toast = ToastNotification.show_message(win, "Uji Toast v1.6.0 OK", kind="success", duration_ms=100)
+        assert toast.isVisible()
+
+        palette = CommandPaletteDialog(is_admin=True)
+        palette.search_input.setText("dark")
+        assert palette.list_widget.count() >= 1
+        palette.close()
+        print("[PASS] 18. Split Payment, Barcode Timbangan, Dual Monitor, Auto-Backup, Audit Log, 3 Tema, Grafik, & Ctrl+K (v1.5.8–v1.6.0) lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -767,7 +1021,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 14 PENGUJIAN (TERMASUK LABEL BARCODE v1.5.4, MULTI-SATUAN v1.5.3, SHIFT v1.5.2, & STRESS 10K) LULUS 100%!")
+    print("\nSEMUA 18 PENGUJIAN LENGKAP (v1.0 HINGGA v1.6.0 FINAL + STRESS 10K) LULUS 100%!")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from src import database
 VALID_PRINTER_MODES = ("simulate", "windows", "usb")
 VALID_DRAWER_MODES = ("print_only", "print_and_drawer", "drawer_only")
 VALID_DRAWER_TRIGGERS = ("cash_only", "all")
+VALID_THEMES = ("clean_retail", "dark_pos", "classic_pro")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "simulate",
@@ -25,6 +26,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cash_drawer_pin": 2,
     "cash_drawer_trigger": "cash_only",
     "qris_sound_enabled": True,
+    "theme": "clean_retail",
+    "touch_mode": False,
+    "auto_backup_enabled": True,
+    "auto_backup_dir": "",
+    "auto_backup_keep": 14,
+    "receipt_logo_path": "",
+    "bon_print_copies": 1,
+    "poin_enabled": True,
+    "poin_rupiah_per_poin": 10000.0,
+    "poin_nilai_per_poin": 100.0,
     "store_info": {
         "nama": "TOKO SAYA",
         "alamat": "",
@@ -130,6 +141,33 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> dict[str, Any
 
     merged["qris_sound_enabled"] = bool(raw.get("qris_sound_enabled", True))
 
+    theme = str(raw.get("theme", merged["theme"])).lower()
+    merged["theme"] = theme if theme in VALID_THEMES else "clean_retail"
+    merged["touch_mode"] = bool(raw.get("touch_mode", False))
+    merged["auto_backup_enabled"] = bool(raw.get("auto_backup_enabled", True))
+    merged["auto_backup_dir"] = str(raw.get("auto_backup_dir") or "").strip()
+    try:
+        merged["auto_backup_keep"] = max(1, min(365, int(raw.get("auto_backup_keep", 14))))
+    except (TypeError, ValueError):
+        merged["auto_backup_keep"] = 14
+
+    merged["receipt_logo_path"] = str(raw.get("receipt_logo_path") or "").strip()
+    try:
+        copies = int(raw.get("bon_print_copies", 1))
+        merged["bon_print_copies"] = 2 if copies >= 2 else 1
+    except (TypeError, ValueError):
+        merged["bon_print_copies"] = 1
+
+    merged["poin_enabled"] = bool(raw.get("poin_enabled", True))
+    try:
+        merged["poin_rupiah_per_poin"] = max(100.0, float(raw.get("poin_rupiah_per_poin", 10000.0)))
+    except (TypeError, ValueError):
+        merged["poin_rupiah_per_poin"] = 10000.0
+    try:
+        merged["poin_nilai_per_poin"] = max(1.0, float(raw.get("poin_nilai_per_poin", 100.0)))
+    except (TypeError, ValueError):
+        merged["poin_nilai_per_poin"] = 100.0
+
     raw_store = raw.get("store_info")
     if isinstance(raw_store, dict):
         for s_key in ("nama", "alamat", "telepon", "footer"):
@@ -169,6 +207,10 @@ def save_config(
     if cash_drawer_trigger not in VALID_DRAWER_TRIGGERS:
         raise ValueError("cash_drawer_trigger harus 'cash_only' atau 'all'.")
 
+    theme = str(config.get("theme", "clean_retail")).lower()
+    if theme not in VALID_THEMES:
+        theme = "clean_retail"
+
     raw_store = config.get("store_info") or {}
     store_nama = str(raw_store.get("nama") or "TOKO SAYA").strip() or "TOKO SAYA"
 
@@ -182,6 +224,16 @@ def save_config(
         "cash_drawer_pin": cash_drawer_pin,
         "cash_drawer_trigger": cash_drawer_trigger,
         "qris_sound_enabled": bool(config.get("qris_sound_enabled", True)),
+        "theme": theme,
+        "touch_mode": bool(config.get("touch_mode", False)),
+        "auto_backup_enabled": bool(config.get("auto_backup_enabled", True)),
+        "auto_backup_dir": str(config.get("auto_backup_dir") or "").strip(),
+        "auto_backup_keep": max(1, min(365, int(config.get("auto_backup_keep", 14)))),
+        "receipt_logo_path": str(config.get("receipt_logo_path") or "").strip(),
+        "bon_print_copies": 2 if int(config.get("bon_print_copies", 1)) >= 2 else 1,
+        "poin_enabled": bool(config.get("poin_enabled", True)),
+        "poin_rupiah_per_poin": max(100.0, float(config.get("poin_rupiah_per_poin", 10000.0))),
+        "poin_nilai_per_poin": max(1.0, float(config.get("poin_nilai_per_poin", 100.0))),
         "store_info": {
             "nama": store_nama,
             "alamat": str(raw_store.get("alamat") or "").strip(),

@@ -56,23 +56,28 @@ def create_transaction(
     bayar: float = 0.0,
     diskon: float = 0.0,
     customer_id: Optional[int] = None,
+    split_payments: Optional[Sequence[dict]] = None,
+    poin_redeemed: int = 0,
+    poin_rupiah_per_poin: float = 10000.0,
+    poin_nilai_per_poin: float = 100.0,
+    poin_enabled: bool = True,
     db_path: DbPath = None,
 ) -> dict:
     """Membuat transaksi penjualan lengkap dalam satu transaksi database atomik.
 
-    Menyimpan ``transactions``, ``transaction_items`` (snapshot HPP & harga jual),
-    memotong ``products.stok``, memperbarui ``customers.total_utang`` (jika ada
-    ``sisa_utang``), dan mencatat ``stock_movements`` bertipe ``'keluar'``.
+    Mendukung multi-satuan (v1.5.3), poin member earn/redeem (v1.5.7), dan
+    Split Payment / bayar gabungan (v1.5.8) via ``split_payments``.
     """
     if not items:
         raise ValueError("Daftar item transaksi tidak boleh kosong.")
-    if metode_bayar not in _ALLOWED_PAYMENT_METHODS:
+    if not split_payments and metode_bayar not in _ALLOWED_PAYMENT_METHODS:
         raise ValueError(
             f"metode_bayar tidak valid: {metode_bayar}. Pilih tunai, qris, atau bon."
         )
 
     bayar_val = _validate_non_negative_amount(bayar, "bayar")
     diskon_val = _validate_non_negative_amount(diskon, "diskon")
+    redeem_poin = max(0, int(poin_redeemed or 0))
 
     normalized_items: list[tuple[int, float, Optional[int]]] = []
     for item in items:
@@ -121,29 +126,118 @@ def create_transaction(
                     )
 
             subtotal = round(sum(item["subtotal"] for item in priced_items), 2)
-            if diskon_val > subtotal:
-                raise ValueError("Diskon tidak boleh melebihi subtotal.")
-            total_harga = round(subtotal - diskon_val, 2)
 
             customer: Optional[sqlite3.Row] = None
             if customer_id is not None:
                 customer = conn.execute(
-                    "SELECT id, nama, limit_utang, total_utang FROM customers WHERE id = ?;",
+                    "SELECT id, nama, limit_utang, total_utang, COALESCE(poin, 0) AS poin FROM customers WHERE id = ?;",
                     (customer_id,),
                 ).fetchone()
                 if customer is None:
                     raise ValueError(f"Pelanggan dengan id={customer_id} tidak ditemukan.")
 
-            if bayar_val >= total_harga:
-                kembalian = round(bayar_val - total_harga, 2)
-                sisa_utang = 0.0
-                status_bayar = "lunas"
-            else:
-                kembalian = 0.0
-                sisa_utang = round(total_harga - bayar_val, 2)
-                status_bayar = "sebagian" if bayar_val > 0 else "bon"
+            # Penukaran poin member (jika digunakan)
+            poin_discount = 0.0
+            if redeem_poin > 0:
+                if customer is None:
+                    raise ValueError("Penukaran poin member wajib memilih pelanggan terdaftar.")
+                avail_poin = int(customer["poin"])
+                if redeem_poin > avail_poin:
+                    raise ValueError(
+                        f"Poin pelanggan '{customer['nama']}' tidak cukup (tersedia {avail_poin}, diminta {redeem_poin})."
+                    )
+                poin_discount = round(
+                    min(max(0.0, subtotal - diskon_val), redeem_poin * float(poin_nilai_per_poin)),
+                    2,
+                )
 
-            if metode_bayar == "bon" or bayar_val < total_harga:
+            effective_diskon = round(diskon_val + poin_discount, 2)
+            if effective_diskon > subtotal:
+                raise ValueError("Diskon tidak boleh melebihi subtotal.")
+            total_harga = round(subtotal - effective_diskon, 2)
+
+            # Hitung pembayaran (tunggal vs Split Payment)
+            normalized_splits: list[tuple[str, float]] = []
+            is_split = 0
+            if split_payments:
+                tunai_paid = 0.0
+                qris_paid = 0.0
+                bon_part = 0.0
+                for sp in split_payments:
+                    m = str(sp.get("metode") or "").lower().strip()
+                    amt = _validate_non_negative_amount(sp.get("jumlah", 0.0), f"split.{m}")
+                    if m not in _ALLOWED_PAYMENT_METHODS:
+                        raise ValueError(f"Metode split tidak valid: {m}")
+                    if amt <= 0:
+                        continue
+                    if m == "tunai":
+                        tunai_paid = round(tunai_paid + amt, 2)
+                    elif m == "qris":
+                        qris_paid = round(qris_paid + amt, 2)
+                    else:
+                        bon_part = round(bon_part + amt, 2)
+
+                non_bon_paid = round(tunai_paid + qris_paid, 2)
+                if non_bon_paid + bon_part < total_harga - 0.01:
+                    raise ValueError(
+                        f"Total pembayaran gabungan ({non_bon_paid + bon_part:,.0f}) kurang dari tagihan ({total_harga:,.0f})."
+                    )
+
+                if non_bon_paid >= total_harga:
+                    bayar_val = non_bon_paid
+                    kembalian = round(non_bon_paid - total_harga, 2)
+                    sisa_utang = 0.0
+                    status_bayar = "lunas"
+                    # Porsi bersih yang masuk ke kas/QRIS (kembalian diambil dari porsi tunai)
+                    tunai_net = round(max(0.0, tunai_paid - kembalian), 2)
+                    if tunai_net > 0:
+                        normalized_splits.append(("tunai", tunai_net))
+                    if qris_paid > 0:
+                        normalized_splits.append(("qris", qris_paid))
+                else:
+                    bayar_val = non_bon_paid
+                    kembalian = 0.0
+                    sisa_utang = round(total_harga - non_bon_paid, 2)
+                    status_bayar = "sebagian" if non_bon_paid > 0 else "bon"
+                    if tunai_paid > 0:
+                        normalized_splits.append(("tunai", tunai_paid))
+                    if qris_paid > 0:
+                        normalized_splits.append(("qris", qris_paid))
+                    if sisa_utang > 0:
+                        normalized_splits.append(("bon", sisa_utang))
+
+                is_split = 1 if len(normalized_splits) > 1 else 0
+                if sisa_utang > 0:
+                    metode_final = "bon"
+                elif qris_paid >= tunai_paid and qris_paid > 0:
+                    metode_final = "qris"
+                else:
+                    metode_final = "tunai"
+            else:
+                metode_final = metode_bayar
+                if bayar_val >= total_harga:
+                    kembalian = round(bayar_val - total_harga, 2)
+                    sisa_utang = 0.0
+                    status_bayar = "lunas"
+                else:
+                    kembalian = 0.0
+                    sisa_utang = round(total_harga - bayar_val, 2)
+                    status_bayar = "sebagian" if bayar_val > 0 else "bon"
+
+                paid_net = round(max(0.0, bayar_val - kembalian), 2)
+                if metode_final == "qris":
+                    if paid_net > 0:
+                        normalized_splits.append(("qris", paid_net))
+                elif metode_final == "tunai":
+                    if paid_net > 0:
+                        normalized_splits.append(("tunai", paid_net))
+                else:
+                    if paid_net > 0:
+                        normalized_splits.append(("tunai", paid_net))
+                if sisa_utang > 0:
+                    normalized_splits.append(("bon", sisa_utang))
+
+            if metode_final == "bon" or sisa_utang > 0:
                 if customer is None:
                     raise ValueError(
                         "Transaksi bon atau kurang bayar wajib menyertakan customer_id."
@@ -156,6 +250,15 @@ def create_transaction(
                         f"melebihi limit utang ({limit_utang})."
                     )
 
+            poin_earned = 0
+            if (
+                poin_enabled
+                and customer is not None
+                and float(poin_rupiah_per_poin) > 0
+                and total_harga > 0
+            ):
+                poin_earned = int(math.floor(total_harga / float(poin_rupiah_per_poin)))
+
             now = datetime.now()
             now_str = now.strftime("%Y-%m-%d %H:%M:%S")
             nomor_struk = _generate_nomor_struk(conn, now)
@@ -165,26 +268,41 @@ def create_transaction(
                 INSERT INTO transactions (
                     nomor_struk, user_id, customer_id, subtotal, diskon,
                     total_harga, bayar, kembalian, sisa_utang,
-                    metode_bayar, status_bayar, created_at
+                    metode_bayar, status_bayar,
+                    poin_earned, poin_redeemed, poin_discount, is_split,
+                    created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     nomor_struk,
                     user_id,
                     customer_id,
                     subtotal,
-                    diskon_val,
+                    effective_diskon,
                     total_harga,
                     bayar_val,
                     kembalian,
                     sisa_utang,
-                    metode_bayar,
+                    metode_final,
                     status_bayar,
+                    poin_earned,
+                    redeem_poin,
+                    poin_discount,
+                    is_split,
                     now_str,
                 ),
             )
             transaction_id = int(cursor.lastrowid)
+
+            for pay_method, pay_amount in normalized_splits:
+                conn.execute(
+                    """
+                    INSERT INTO transaction_payments (transaction_id, metode, jumlah, created_at)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (transaction_id, pay_method, round(float(pay_amount), 2), now_str),
+                )
 
             for priced in priced_items:
                 pid = priced["product_id"]
@@ -236,15 +354,19 @@ def create_transaction(
                     (pid, base_qty, ket_move, user_id, now_str),
                 )
 
-            if sisa_utang > 0 and customer_id is not None:
-                conn.execute(
-                    """
-                    UPDATE customers
-                    SET total_utang = ROUND(total_utang + ?, 2)
-                    WHERE id = ?;
-                    """,
-                    (sisa_utang, customer_id),
-                )
+            if customer_id is not None:
+                poin_delta = poin_earned - redeem_poin
+                if sisa_utang > 0 or poin_delta != 0:
+                    conn.execute(
+                        """
+                        UPDATE customers
+                        SET
+                            total_utang = ROUND(total_utang + ?, 2),
+                            poin = MAX(0, COALESCE(poin, 0) + ?)
+                        WHERE id = ?;
+                        """,
+                        (sisa_utang, poin_delta, customer_id),
+                    )
 
             trx_row = conn.execute(
                 "SELECT * FROM transactions WHERE id = ?;",
@@ -260,14 +382,19 @@ def create_transaction(
                 """,
                 (transaction_id,),
             ).fetchall()
+            pay_rows = conn.execute(
+                "SELECT * FROM transaction_payments WHERE transaction_id = ? ORDER BY id ASC;",
+                (transaction_id,),
+            ).fetchall()
 
             result = dict(trx_row)
             result["items"] = [dict(row) for row in item_rows]
+            result["payments"] = [dict(row) for row in pay_rows]
             return result
 
 
 def get_transaction(transaction_id: int, db_path: DbPath = None) -> Optional[dict]:
-    """Mengambil satu transaksi beserta daftar itemnya berdasarkan ID."""
+    """Mengambil satu transaksi beserta daftar item dan rincian pembayaran berdasarkan ID."""
     with closing(database.get_connection(db_path)) as conn:
         trx_row = conn.execute(
             """
@@ -292,9 +419,14 @@ def get_transaction(transaction_id: int, db_path: DbPath = None) -> Optional[dic
             """,
             (transaction_id,),
         ).fetchall()
+        pay_rows = conn.execute(
+            "SELECT * FROM transaction_payments WHERE transaction_id = ? ORDER BY id ASC;",
+            (transaction_id,),
+        ).fetchall()
 
         result = dict(trx_row)
         result["items"] = [dict(row) for row in item_rows]
+        result["payments"] = [dict(row) for row in pay_rows]
         return result
 
 

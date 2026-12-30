@@ -1210,6 +1210,9 @@ class ProductsView(QWidget):
         )
         self.print_labels_btn.clicked.connect(self._open_label_print_dialog)
 
+        self.promo_btn = QPushButton("Promo && Diskon")
+        self.promo_btn.clicked.connect(self._open_promo_dialog)
+
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.refresh_data)
 
@@ -1218,6 +1221,7 @@ class ProductsView(QWidget):
             header_row.addWidget(self.edit_btn)
             header_row.addWidget(self.delete_btn)
             header_row.addWidget(self.import_excel_btn)
+            header_row.addWidget(self.promo_btn)
         header_row.addWidget(self.print_labels_btn)
         header_row.addWidget(self.refresh_btn)
         layout.addLayout(header_row)
@@ -1647,4 +1651,13 @@ class ProductsView(QWidget):
         if dialog.barcodes_generated:
             self.refresh_data()
             self.products_changed.emit()
+
+    def _open_promo_dialog(self) -> None:
+        if not self.is_admin:
+            return
+        from src.ui.promo_dialog import PromoManagerDialog
+
+        dlg = PromoManagerDialog(parent=self)
+        dlg.exec()
+        self.products_changed.emit()
 
