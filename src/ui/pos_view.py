@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -38,10 +39,11 @@ from PySide6.QtWidgets import (
 )
 
 from src import database
-from src.models import customer_repo, product_repo, transaction_repo
+from src.models import customer_repo, hold_repo, product_repo, transaction_repo
 from src.services import sound_service
 from src.services.pricing_service import calculate_item_price
-from src.ui.pos_dialogs import QuantityDialog, SearchProductDialog
+from src.ui.pos_dialogs import HeldCartsDialog, QuantityDialog, SearchProductDialog
+from src.ui.return_dialogs import FindTransactionForReturnDialog
 from src.ui.styles import (
     COLOR_STOCK_LOW_BG,
     COLOR_STOCK_LOW_FG,
@@ -59,6 +61,7 @@ class PosView(QWidget):
     """Layar Kasir (POS) gaya SID Retail PRO v5 dengan pembayaran langsung & shortcut lengkap."""
 
     transaction_completed = Signal(dict)
+    return_completed = Signal()
     reprint_requested = Signal()
     open_drawer_requested = Signal()
     navigate_requested = Signal(str)
@@ -179,29 +182,47 @@ class PosView(QWidget):
         scan_row.addWidget(self.add_scan_btn)
 
         shortcut_row = QHBoxLayout()
-        shortcut_row.setSpacing(6)
+        shortcut_row.setSpacing(5)
 
-        self.search_btn = QPushButton("[F1] Cari Barang")
+        self.search_btn = QPushButton("[F1] Cari")
         self.search_btn.setMinimumHeight(28)
         self.search_btn.clicked.connect(self._open_search_dialog)
 
-        self.edit_qty_btn = QPushButton("[F2] Ubah Qty")
+        self.edit_qty_btn = QPushButton("[F2] Qty")
         self.edit_qty_btn.setMinimumHeight(28)
         self.edit_qty_btn.clicked.connect(self._edit_selected_qty)
 
-        self.open_drawer_btn = QPushButton("[F10] Buka Laci")
+        self.hold_btn = QPushButton("[F4] Tahan")
+        self.hold_btn.setMinimumHeight(28)
+        self.hold_btn.setToolTip("Tahan / parkir keranjang belanja saat ini sementara")
+        self.hold_btn.clicked.connect(self._handle_hold_cart)
+
+        self.recall_btn = QPushButton("[F5] Panggil (0)")
+        self.recall_btn.setMinimumHeight(28)
+        self.recall_btn.setToolTip("Panggil kembali keranjang belanja yang ditahan")
+        self.recall_btn.clicked.connect(self._handle_recall_cart)
+
+        self.retur_void_btn = QPushButton("[F6] Retur/Void")
+        self.retur_void_btn.setMinimumHeight(28)
+        self.retur_void_btn.setToolTip("Retur barang atau batalkan nota (memerlukan otorisasi Admin)")
+        self.retur_void_btn.clicked.connect(self._handle_open_return_dialog)
+
+        self.open_drawer_btn = QPushButton("[F10] Laci")
         self.open_drawer_btn.setObjectName("WarningButton")
         self.open_drawer_btn.setMinimumHeight(28)
         self.open_drawer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_drawer_btn.clicked.connect(self._handle_open_drawer)
 
-        self.clear_btn = QPushButton("[Esc] Kosongkan Keranjang")
+        self.clear_btn = QPushButton("[Esc] Batal")
         self.clear_btn.setObjectName("DangerButton")
         self.clear_btn.setMinimumHeight(28)
         self.clear_btn.clicked.connect(self._handle_clear_cart)
 
         shortcut_row.addWidget(self.search_btn)
         shortcut_row.addWidget(self.edit_qty_btn)
+        shortcut_row.addWidget(self.hold_btn)
+        shortcut_row.addWidget(self.recall_btn)
+        shortcut_row.addWidget(self.retur_void_btn)
         shortcut_row.addWidget(self.open_drawer_btn)
         shortcut_row.addStretch(1)
         shortcut_row.addWidget(self.clear_btn)
@@ -592,6 +613,18 @@ class PosView(QWidget):
         self.shortcut_qty.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut_qty.activated.connect(self._edit_selected_qty)
 
+        self.shortcut_hold = QShortcut(QKeySequence("F4"), self)
+        self.shortcut_hold.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_hold.activated.connect(self._handle_hold_cart)
+
+        self.shortcut_recall = QShortcut(QKeySequence("F5"), self)
+        self.shortcut_recall.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_recall.activated.connect(self._handle_recall_cart)
+
+        self.shortcut_retur = QShortcut(QKeySequence("F6"), self)
+        self.shortcut_retur.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.shortcut_retur.activated.connect(self._handle_open_return_dialog)
+
         self.shortcut_pay = QShortcut(QKeySequence("F8"), self)
         self.shortcut_pay.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut_pay.activated.connect(self._handle_checkout)
@@ -718,10 +751,11 @@ class PosView(QWidget):
         QTimer.singleShot(0, self.focus_barcode_input)
 
     def refresh_data(self) -> None:
-        """Menyegarkan nomor faktur, daftar pelanggan, tombol cepat barang, & keranjang."""
+        """Menyegarkan nomor faktur, daftar pelanggan, tombol cepat barang, badge hold, & keranjang."""
         self.faktur_input.setText(self._preview_next_faktur())
         self._load_customers_combo()
         self._rebuild_quick_products_grid()
+        self._update_hold_badge()
 
         if self._cart:
             with closing(database.get_connection()) as conn:
@@ -1325,4 +1359,168 @@ class PosView(QWidget):
     def _handle_open_drawer(self) -> None:
         self.open_drawer_requested.emit()
         QTimer.singleShot(0, self.focus_barcode_input)
+
+    def _update_hold_badge(self) -> None:
+        count = hold_repo.count_held_carts()
+        self.recall_btn.setText(f"[F5] Panggil ({count})")
+
+    def _handle_hold_cart(self) -> None:
+        if not self._cart:
+            QMessageBox.information(
+                self,
+                "Keranjang Kosong",
+                "Tambahkan barang ke keranjang terlebih dahulu sebelum menahan transaksi.",
+            )
+            QTimer.singleShot(0, self.focus_barcode_input)
+            return
+
+        catatan, ok = QInputDialog.getText(
+            self,
+            "Tahan Transaksi (F4)",
+            "Catatan / nama pembeli untuk menandai keranjang ini (opsional):",
+        )
+        if not ok:
+            QTimer.singleShot(0, self.focus_barcode_input)
+            return
+
+        cust = self._selected_customer()
+        customer_id = int(cust["id"]) if cust is not None else None
+        diskon = round(float(self.diskon_spin.value()), 2)
+
+        try:
+            saved = hold_repo.hold_cart(
+                user_id=int(self.current_user["id"]),
+                items=self._cart,
+                diskon=diskon,
+                customer_id=customer_id,
+                catatan=catatan,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal Menahan Transaksi", str(exc))
+            return
+
+        self._reset_cart()
+        self._update_hold_badge()
+        self.last_trx_label.setText(
+            f"Ditahan: {saved.get('kode_hold', '')} ({saved.get('item_count', 0)} item)"
+        )
+        QTimer.singleShot(0, self.focus_barcode_input)
+
+    def _restore_held_cart(self, hold_data: dict) -> bool:
+        """Memuat ulang item dari nota tertahan ke keranjang aktif dengan validasi harga & stok terbaru."""
+        items_raw = hold_data.get("items") or []
+        restored: list[dict] = []
+        skipped_notes: list[str] = []
+
+        with closing(database.get_connection()) as conn:
+            for item in items_raw:
+                pid = int(item["product_id"])
+                req_qty = float(item["qty"])
+                fresh = product_repo.get_product(pid)
+                if fresh is None or int(fresh.get("is_active", 1)) == 0:
+                    skipped_notes.append(f"- {item.get('nama', pid)}: produk sudah nonaktif/dihapus.")
+                    continue
+                avail = float(fresh["stok"])
+                if avail <= 0:
+                    skipped_notes.append(f"- {fresh['nama']}: stok habis.")
+                    continue
+                use_qty = min(req_qty, avail)
+                if int(fresh["is_curah"]) == 0:
+                    use_qty = float(int(use_qty))
+                if use_qty <= 0:
+                    skipped_notes.append(f"- {fresh['nama']}: stok tidak mencukupi.")
+                    continue
+                if use_qty < req_qty:
+                    skipped_notes.append(
+                        f"- {fresh['nama']}: qty disesuaikan dari {req_qty} menjadi {use_qty} (mengikuti stok)."
+                    )
+                priced = calculate_item_price(conn, pid, use_qty)
+                restored.append(
+                    {
+                        "product_id": pid,
+                        "barcode": fresh.get("barcode") or "-",
+                        "nama": fresh["nama"],
+                        "satuan": fresh["satuan"],
+                        "is_curah": int(fresh["is_curah"]),
+                        "stok_tersedia": avail,
+                        "qty": priced["qty"],
+                        "harga_beli": priced["harga_beli"],
+                        "harga_satuan": priced["harga_satuan"],
+                        "is_grosir": priced["is_grosir"],
+                        "tier_min_qty": priced["tier_min_qty"],
+                        "subtotal": priced["subtotal"],
+                    }
+                )
+
+        if not restored:
+            QMessageBox.warning(
+                self,
+                "Tidak Dapat Memanggil Nota",
+                "Semua item pada nota tertahan ini sudah habis atau tidak aktif:\n"
+                + "\n".join(skipped_notes),
+            )
+            return False
+
+        self._reset_cart()
+        self._cart = restored
+        if hold_data.get("customer_id") is not None:
+            idx = self.customer_combo.findData(int(hold_data["customer_id"]))
+            if idx >= 0:
+                self.customer_combo.setCurrentIndex(idx)
+        restored_subtotal = self._current_subtotal()
+        self.diskon_spin.setMaximum(restored_subtotal)
+        self.diskon_spin.setValue(min(restored_subtotal, float(hold_data.get("diskon", 0.0))))
+        self._render_cart_table(select_row=0)
+        self._recalculate_totals()
+
+        hold_repo.delete_held_cart(int(hold_data["id"]))
+        self._update_hold_badge()
+        self.last_trx_label.setText(f"Dipanggil: {hold_data.get('kode_hold', '')}")
+
+        if skipped_notes:
+            QMessageBox.information(
+                self,
+                "Catatan Penyesuaian Stok",
+                "Sebagian item disesuaikan dengan stok terbaru:\n" + "\n".join(skipped_notes),
+            )
+        return True
+
+    def _handle_recall_cart(self) -> None:
+        if hold_repo.count_held_carts() == 0:
+            QMessageBox.information(
+                self,
+                "Tidak Ada Nota Tertahan",
+                "Saat ini belum ada keranjang transaksi yang ditahan (tekan F4 untuk menahan keranjang).",
+            )
+            QTimer.singleShot(0, self.focus_barcode_input)
+            return
+
+        if self._cart:
+            reply = QMessageBox.question(
+                self,
+                "Keranjang Aktif Masih Terisi",
+                "Keranjang saat ini masih berisi barang. Tahan dulu atau kosongkan?\n"
+                "Klik 'Yes' untuk mengganti keranjang saat ini dengan nota tertahan yang dipilih.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                QTimer.singleShot(0, self.focus_barcode_input)
+                return
+
+        dialog = HeldCartsDialog(parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.recalled_hold is not None:
+            self._restore_held_cart(dialog.recalled_hold)
+        else:
+            self._update_hold_badge()
+        QTimer.singleShot(0, self.focus_barcode_input)
+
+    def _handle_open_return_dialog(self) -> None:
+        dialog = FindTransactionForReturnDialog(current_user=self.current_user, parent=self)
+        dialog.exec()
+        if dialog.changed:
+            self.refresh_data()
+            self.return_completed.emit()
+        QTimer.singleShot(0, self.focus_barcode_input)
+
 

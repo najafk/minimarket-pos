@@ -784,3 +784,136 @@ class PaymentDialog(QDialog):
 
         self.completed_transaction = trx
         self.accept()
+
+
+class HeldCartsDialog(QDialog):
+    """Dialog daftar keranjang tertahan (F5) untuk dipanggil kembali ke Kasir atau dihapus."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.recalled_hold: Optional[dict] = None
+        self._holds: list[dict] = []
+
+        self.setWindowTitle("Daftar Nota Tertahan — Panggil Keranjang (F5)")
+        self.setMinimumSize(760, 420)
+        self._build_ui()
+        self._load_holds()
+
+    def _build_ui(self) -> None:
+        from src.models import hold_repo  # lokal agar tidak circular
+
+        self._hold_repo = hold_repo
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "Pilih salah satu transaksi yang sedang ditahan (parkir) lalu klik "
+            "'Panggil ke Keranjang' untuk melanjutkan pembayaran."
+        )
+        hint.setObjectName("MutedLabel")
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Kode Hold", "Waktu", "Catatan / Pembeli", "Kasir", "Item", "Estimasi Total"]
+        )
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((0, 130), (1, 135), (3, 100), (4, 65), (5, 115)):
+            self.table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive
+            )
+            self.table.setColumnWidth(col, w)
+        self.table.doubleClicked.connect(self._handle_recall)
+        layout.addWidget(self.table, 1)
+
+        btn_row = QHBoxLayout()
+        self.delete_btn = QPushButton("Hapus Nota Tertahan")
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.clicked.connect(self._handle_delete)
+        btn_row.addWidget(self.delete_btn)
+        btn_row.addStretch(1)
+
+        close_btn = QPushButton("Tutup")
+        close_btn.clicked.connect(self.reject)
+        self.recall_btn = QPushButton("Panggil ke Keranjang (Enter)")
+        self.recall_btn.setObjectName("PrimaryButton")
+        self.recall_btn.setDefault(True)
+        self.recall_btn.clicked.connect(self._handle_recall)
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(self.recall_btn)
+        layout.addLayout(btn_row)
+
+    def _load_holds(self) -> None:
+        self._holds = self._hold_repo.list_held_carts()
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(self._holds))
+            for idx, hold in enumerate(self._holds):
+                note_parts = []
+                if hold.get("catatan"):
+                    note_parts.append(str(hold["catatan"]))
+                if hold.get("customer_nama"):
+                    note_parts.append(f"[{hold['customer_nama']}]")
+                note_text = " ".join(note_parts) or "-"
+                vals = (
+                    str(hold["kode_hold"]),
+                    str(hold["created_at"]),
+                    note_text,
+                    str(hold.get("kasir_nama") or "-"),
+                    f"{hold['item_count']} item",
+                    format_rupiah(hold["total_estimasi"]),
+                )
+                for c_idx, txt in enumerate(vals):
+                    cell = QTableWidgetItem(txt)
+                    if c_idx == 5:
+                        cell.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    elif c_idx == 4:
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.table.setItem(idx, c_idx, cell)
+        finally:
+            self.table.setUpdatesEnabled(True)
+
+        has_rows = len(self._holds) > 0
+        self.recall_btn.setEnabled(has_rows)
+        self.delete_btn.setEnabled(has_rows)
+        if has_rows:
+            self.table.selectRow(0)
+
+    def _selected_hold(self) -> Optional[dict]:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._holds):
+            return self._holds[row]
+        return None
+
+    def _handle_recall(self) -> None:
+        hold = self._selected_hold()
+        if hold is None:
+            return
+        self.recalled_hold = hold
+        self.accept()
+
+    def _handle_delete(self) -> None:
+        hold = self._selected_hold()
+        if hold is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Hapus Nota Tertahan?",
+            f"Hapus keranjang tertahan '{hold['kode_hold']}' secara permanen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._hold_repo.delete_held_cart(int(hold["id"]))
+        self._load_holds()
+

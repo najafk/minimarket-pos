@@ -171,7 +171,8 @@ def main() -> None:
                 ).fetchall()
             }
             user_count = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
-        assert len(tables) == 9
+        assert len(tables) >= 12
+        assert {"users", "products", "transactions", "held_carts", "returns", "return_items"}.issubset(tables)
         assert user_count == 2
 
         try:
@@ -179,7 +180,7 @@ def main() -> None:
             raise AssertionError("Backup ke file sumber yang sama harus ditolak.")
         except ValueError:
             pass
-    print("OK - Backup SQLite valid (9 tabel + data utuh) dan proteksi path sama aktif.")
+    print(f"OK - Backup SQLite valid ({len(tables)} tabel + data utuh) dan proteksi path sama aktif.")
 
     print("\n--- Pratinjau Struk 58mm ---")
     print(text_58.rstrip())

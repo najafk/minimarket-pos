@@ -252,7 +252,13 @@ def get_transaction(transaction_id: int, db_path: DbPath = None) -> Optional[dic
     """Mengambil satu transaksi beserta daftar itemnya berdasarkan ID."""
     with closing(database.get_connection(db_path)) as conn:
         trx_row = conn.execute(
-            "SELECT * FROM transactions WHERE id = ?;",
+            """
+            SELECT t.*, u.nama AS kasir_nama, c.nama AS customer_nama
+            FROM transactions t
+            JOIN users u ON u.id = t.user_id
+            LEFT JOIN customers c ON c.id = t.customer_id
+            WHERE t.id = ?;
+            """,
             (transaction_id,),
         ).fetchone()
         if trx_row is None:
@@ -260,7 +266,7 @@ def get_transaction(transaction_id: int, db_path: DbPath = None) -> Optional[dic
 
         item_rows = conn.execute(
             """
-            SELECT ti.*, p.nama, p.barcode, p.satuan
+            SELECT ti.*, p.nama, p.barcode, p.satuan, p.is_curah
             FROM transaction_items ti
             JOIN products p ON p.id = ti.product_id
             WHERE ti.transaction_id = ?
@@ -272,3 +278,522 @@ def get_transaction(transaction_id: int, db_path: DbPath = None) -> Optional[dic
         result = dict(trx_row)
         result["items"] = [dict(row) for row in item_rows]
         return result
+
+
+def get_transaction_by_nomor(nomor_struk: str, db_path: DbPath = None) -> Optional[dict]:
+    """Mencari transaksi berdasarkan nomor struk (pencarian tepat/case-insensitive)."""
+    cleaned = nomor_struk.strip() if isinstance(nomor_struk, str) else ""
+    if not cleaned:
+        return None
+    with closing(database.get_connection(db_path)) as conn:
+        row = conn.execute(
+            "SELECT id FROM transactions WHERE LOWER(nomor_struk) = LOWER(?);",
+            (cleaned,),
+        ).fetchone()
+        if row is None:
+            return None
+        trx_id = int(row["id"])
+    return get_transaction(trx_id, db_path=db_path)
+
+
+def _generate_nomor_retur(conn: sqlite3.Connection, prefix_code: str, now: datetime) -> str:
+    date_str = now.strftime("%Y%m%d")
+    prefix = f"{prefix_code}-{date_str}-"
+    row = conn.execute(
+        """
+        SELECT nomor_retur FROM returns
+        WHERE nomor_retur LIKE ?
+        ORDER BY nomor_retur DESC
+        LIMIT 1;
+        """,
+        (f"{prefix}%",),
+    ).fetchone()
+    next_seq = 1
+    if row is not None:
+        try:
+            next_seq = int(str(row["nomor_retur"]).rsplit("-", 1)[-1]) + 1
+        except ValueError:
+            next_seq = 1
+    return f"{prefix}{next_seq:04d}"
+
+
+def get_transaction_returnable_items(
+    transaction_id: int,
+    db_path: DbPath = None,
+) -> Optional[dict]:
+    """Mengambil detail transaksi beserta sisa qty tiap item yang masih dapat diretur."""
+    with closing(database.get_connection(db_path)) as conn:
+        trx_row = conn.execute(
+            """
+            SELECT t.*, u.nama AS kasir_nama, c.nama AS customer_nama
+            FROM transactions t
+            JOIN users u ON u.id = t.user_id
+            LEFT JOIN customers c ON c.id = t.customer_id
+            WHERE t.id = ?;
+            """,
+            (int(transaction_id),),
+        ).fetchone()
+        if trx_row is None:
+            return None
+
+        item_rows = conn.execute(
+            """
+            SELECT
+                ti.*,
+                p.nama,
+                p.barcode,
+                p.satuan,
+                p.is_curah,
+                COALESCE(
+                    (
+                        SELECT SUM(ri.qty)
+                        FROM return_items ri
+                        JOIN returns r ON r.id = ri.return_id
+                        WHERE ri.transaction_item_id = ti.id
+                    ),
+                    0.0
+                ) AS qty_returned
+            FROM transaction_items ti
+            JOIN products p ON p.id = ti.product_id
+            WHERE ti.transaction_id = ?
+            ORDER BY ti.id ASC;
+            """,
+            (int(transaction_id),),
+        ).fetchall()
+
+        prev_refund_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(total_refund), 0.0) AS prev_refund
+            FROM returns
+            WHERE transaction_id = ? AND tipe = 'retur';
+            """,
+            (int(transaction_id),),
+        ).fetchone()
+        prev_refund = round(float(prev_refund_row["prev_refund"]), 2)
+
+    items: list[dict] = []
+    for row in item_rows:
+        d = dict(row)
+        qty_beli = round(float(d["qty"]), 4)
+        qty_ret = round(float(d["qty_returned"]), 4)
+        d["qty_returned"] = qty_ret
+        d["qty_remaining"] = max(0.0, round(qty_beli - qty_ret, 4))
+        items.append(d)
+
+    result = dict(trx_row)
+    result["items"] = items
+    result["total_returned_amount"] = prev_refund
+    result["max_refundable_amount"] = max(
+        0.0, round(float(result["total_harga"]) - prev_refund, 2)
+    )
+    return result
+
+
+def void_transaction(
+    transaction_id: int,
+    alasan: str,
+    user_id: int,
+    authorized_by: Optional[int] = None,
+    db_path: DbPath = None,
+) -> dict:
+    """Membatalkan seluruh nota (Void) secara atomik: stok kembali, utang/kas dikoreksi."""
+    cleaned_reason = alasan.strip() if isinstance(alasan, str) else ""
+    if not cleaned_reason:
+        raise ValueError("Alasan pembatalan (void) wajib diisi.")
+
+    auth_uid = int(authorized_by) if authorized_by is not None else int(user_id)
+    now = datetime.now()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            trx = conn.execute(
+                "SELECT * FROM transactions WHERE id = ?;",
+                (int(transaction_id),),
+            ).fetchone()
+            if trx is None:
+                raise ValueError(f"Transaksi dengan id={transaction_id} tidak ditemukan.")
+            if int(trx["is_void"]) == 1:
+                raise ValueError(f"Nota {trx['nomor_struk']} sudah pernah dibatalkan (VOID).")
+
+            prior_ret = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM returns WHERE transaction_id = ?;",
+                (int(transaction_id),),
+            ).fetchone()["cnt"]
+            if int(prior_ret) > 0:
+                raise ValueError(
+                    f"Nota {trx['nomor_struk']} sudah pernah memiliki retur sebagian. "
+                    "Gunakan menu Retur Barang untuk mengembalikan sisa item."
+                )
+
+            item_rows = conn.execute(
+                "SELECT * FROM transaction_items WHERE transaction_id = ? ORDER BY id ASC;",
+                (int(transaction_id),),
+            ).fetchall()
+
+            nomor_struk = str(trx["nomor_struk"])
+            total_harga = round(float(trx["total_harga"]), 2)
+            old_sisa_utang = round(float(trx["sisa_utang"]), 2)
+            customer_id = trx["customer_id"]
+
+            potong_utang = old_sisa_utang if (customer_id is not None and old_sisa_utang > 0) else 0.0
+            refund_tunai = round(max(0.0, total_harga - potong_utang), 2)
+
+            conn.execute(
+                """
+                UPDATE transactions
+                SET is_void = 1, void_reason = ?, voided_at = ?, voided_by = ?, sisa_utang = 0.0
+                WHERE id = ?;
+                """,
+                (cleaned_reason, now_str, auth_uid, int(transaction_id)),
+            )
+
+            if potong_utang > 0 and customer_id is not None:
+                conn.execute(
+                    """
+                    UPDATE customers
+                    SET total_utang = MAX(0.0, ROUND(total_utang - ?, 2))
+                    WHERE id = ?;
+                    """,
+                    (potong_utang, int(customer_id)),
+                )
+
+            nomor_retur = _generate_nomor_retur(conn, "VOID", now)
+            ret_cursor = conn.execute(
+                """
+                INSERT INTO returns (
+                    nomor_retur, transaction_id, tipe, alasan,
+                    total_refund, potong_utang, refund_tunai,
+                    user_id, authorized_by, created_at
+                )
+                VALUES (?, ?, 'void', ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    nomor_retur,
+                    int(transaction_id),
+                    cleaned_reason,
+                    total_harga,
+                    potong_utang,
+                    refund_tunai,
+                    int(user_id),
+                    auth_uid,
+                    now_str,
+                ),
+            )
+            return_id = int(ret_cursor.lastrowid)
+
+            for item in item_rows:
+                pid = int(item["product_id"])
+                qty = round(float(item["qty"]), 4)
+                conn.execute(
+                    """
+                    INSERT INTO return_items (
+                        return_id, transaction_item_id, product_id, qty,
+                        harga_beli_saat_itu, harga_jual_saat_itu, subtotal
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        return_id,
+                        int(item["id"]),
+                        pid,
+                        qty,
+                        float(item["harga_beli_saat_itu"]),
+                        float(item["harga_jual_saat_itu"]),
+                        round(float(item["subtotal"]), 2),
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE products
+                    SET stok = ROUND(stok + ?, 4), updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (qty, now_str, pid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
+                    VALUES (?, 'masuk', ?, ?, ?, ?);
+                    """,
+                    (
+                        pid,
+                        qty,
+                        f"Void nota {nomor_struk}: {cleaned_reason}",
+                        int(user_id),
+                        now_str,
+                    ),
+                )
+
+    return {
+        "return_id": return_id,
+        "nomor_retur": nomor_retur,
+        "transaction_id": int(transaction_id),
+        "nomor_struk": nomor_struk,
+        "tipe": "void",
+        "alasan": cleaned_reason,
+        "total_refund": total_harga,
+        "potong_utang": potong_utang,
+        "refund_tunai": refund_tunai,
+        "items_restored": len(item_rows),
+    }
+
+
+def create_return(
+    transaction_id: int,
+    items_to_return: Sequence[dict],
+    alasan: str,
+    user_id: int,
+    authorized_by: Optional[int] = None,
+    db_path: DbPath = None,
+) -> dict:
+    """Memproses retur barang sebagian/penuh secara atomik: stok kembali & refund/utang disesuaikan."""
+    cleaned_reason = alasan.strip() if isinstance(alasan, str) else ""
+    if not cleaned_reason:
+        raise ValueError("Alasan retur wajib diisi.")
+    if not items_to_return:
+        raise ValueError("Pilih minimal satu barang dengan qty > 0 untuk diretur.")
+
+    auth_uid = int(authorized_by) if authorized_by is not None else int(user_id)
+    now = datetime.now()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            trx = conn.execute(
+                "SELECT * FROM transactions WHERE id = ?;",
+                (int(transaction_id),),
+            ).fetchone()
+            if trx is None:
+                raise ValueError(f"Transaksi dengan id={transaction_id} tidak ditemukan.")
+            if int(trx["is_void"]) == 1:
+                raise ValueError(f"Nota {trx['nomor_struk']} sudah dibatalkan (VOID).")
+
+            trx_items_rows = conn.execute(
+                """
+                SELECT
+                    ti.*,
+                    p.nama,
+                    p.is_curah,
+                    COALESCE(
+                        (SELECT SUM(ri.qty) FROM return_items ri WHERE ri.transaction_item_id = ti.id),
+                        0.0
+                    ) AS qty_returned
+                FROM transaction_items ti
+                JOIN products p ON p.id = ti.product_id
+                WHERE ti.transaction_id = ?;
+                """,
+                (int(transaction_id),),
+            ).fetchall()
+            trx_item_map = {int(r["id"]): dict(r) for r in trx_items_rows}
+
+            prev_refund = round(
+                float(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(total_refund), 0.0) AS s FROM returns WHERE transaction_id = ? AND tipe = 'retur';",
+                        (int(transaction_id),),
+                    ).fetchone()["s"]
+                ),
+                2,
+            )
+            max_refundable = max(0.0, round(float(trx["total_harga"]) - prev_refund, 2))
+
+            validated_entries: list[dict] = []
+            seen_ti_ids: set[int] = set()
+            raw_refund_sum = 0.0
+
+            for entry in items_to_return:
+                ti_id = int(entry["transaction_item_id"])
+                if ti_id in seen_ti_ids:
+                    raise ValueError("Item retur duplikat tidak diperbolehkan.")
+                seen_ti_ids.add(ti_id)
+
+                if ti_id not in trx_item_map:
+                    raise ValueError(f"Item transaksi id={ti_id} tidak ditemukan pada nota ini.")
+                ti = trx_item_map[ti_id]
+
+                qty_val = round(float(entry["qty"]), 4)
+                if not math.isfinite(qty_val) or qty_val <= 0:
+                    raise ValueError(f"Qty retur untuk '{ti['nama']}' harus lebih besar dari 0.")
+                if int(ti["is_curah"]) == 0 and not float(qty_val).is_integer():
+                    raise ValueError(
+                        f"Barang satuan '{ti['nama']}' hanya menerima qty retur bilangan bulat."
+                    )
+
+                qty_remaining = max(
+                    0.0, round(float(ti["qty"]) - float(ti["qty_returned"]), 4)
+                )
+                if qty_val > qty_remaining + 1e-6:
+                    raise ValueError(
+                        f"Qty retur '{ti['nama']}' ({qty_val}) melebihi sisa yang bisa diretur ({qty_remaining})."
+                    )
+
+                sub_ret = round(qty_val * float(ti["harga_jual_saat_itu"]), 2)
+                raw_refund_sum = round(raw_refund_sum + sub_ret, 2)
+                validated_entries.append(
+                    {
+                        "transaction_item_id": ti_id,
+                        "product_id": int(ti["product_id"]),
+                        "nama": str(ti["nama"]),
+                        "qty": qty_val,
+                        "harga_beli_saat_itu": float(ti["harga_beli_saat_itu"]),
+                        "harga_jual_saat_itu": float(ti["harga_jual_saat_itu"]),
+                        "subtotal": sub_ret,
+                    }
+                )
+
+            if not validated_entries:
+                raise ValueError("Tidak ada item valid yang dipilih untuk diretur.")
+
+            # Pastikan total akumulasi refund tidak pernah melampaui total bayar nota setelah diskon
+            total_refund = round(min(raw_refund_sum, max_refundable), 2)
+            old_sisa_utang = round(float(trx["sisa_utang"]), 2)
+            customer_id = trx["customer_id"]
+
+            if customer_id is not None and old_sisa_utang > 0:
+                potong_utang = round(min(old_sisa_utang, total_refund), 2)
+            else:
+                potong_utang = 0.0
+            refund_tunai = round(max(0.0, total_refund - potong_utang), 2)
+
+            nomor_struk = str(trx["nomor_struk"])
+            nomor_retur = _generate_nomor_retur(conn, "RET", now)
+
+            ret_cursor = conn.execute(
+                """
+                INSERT INTO returns (
+                    nomor_retur, transaction_id, tipe, alasan,
+                    total_refund, potong_utang, refund_tunai,
+                    user_id, authorized_by, created_at
+                )
+                VALUES (?, ?, 'retur', ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    nomor_retur,
+                    int(transaction_id),
+                    cleaned_reason,
+                    total_refund,
+                    potong_utang,
+                    refund_tunai,
+                    int(user_id),
+                    auth_uid,
+                    now_str,
+                ),
+            )
+            return_id = int(ret_cursor.lastrowid)
+
+            for item in validated_entries:
+                conn.execute(
+                    """
+                    INSERT INTO return_items (
+                        return_id, transaction_item_id, product_id, qty,
+                        harga_beli_saat_itu, harga_jual_saat_itu, subtotal
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        return_id,
+                        item["transaction_item_id"],
+                        item["product_id"],
+                        item["qty"],
+                        item["harga_beli_saat_itu"],
+                        item["harga_jual_saat_itu"],
+                        item["subtotal"],
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE products
+                    SET stok = ROUND(stok + ?, 4), updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (item["qty"], now_str, item["product_id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
+                    VALUES (?, 'masuk', ?, ?, ?, ?);
+                    """,
+                    (
+                        item["product_id"],
+                        item["qty"],
+                        f"Retur {nomor_retur} ({nomor_struk}): {cleaned_reason}",
+                        int(user_id),
+                        now_str,
+                    ),
+                )
+
+            if potong_utang > 0 and customer_id is not None:
+                new_sisa = max(0.0, round(old_sisa_utang - potong_utang, 2))
+                new_status = "lunas" if new_sisa == 0.0 else str(trx["status_bayar"])
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET sisa_utang = ?, status_bayar = ?
+                    WHERE id = ?;
+                    """,
+                    (new_sisa, new_status, int(transaction_id)),
+                )
+                conn.execute(
+                    """
+                    UPDATE customers
+                    SET total_utang = MAX(0.0, ROUND(total_utang - ?, 2))
+                    WHERE id = ?;
+                    """,
+                    (potong_utang, int(customer_id)),
+                )
+
+    return {
+        "return_id": return_id,
+        "nomor_retur": nomor_retur,
+        "transaction_id": int(transaction_id),
+        "nomor_struk": nomor_struk,
+        "tipe": "retur",
+        "alasan": cleaned_reason,
+        "total_refund": total_refund,
+        "potong_utang": potong_utang,
+        "refund_tunai": refund_tunai,
+        "items": validated_entries,
+    }
+
+
+def list_returns(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = 200,
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Mengambil riwayat retur barang dan pembatalan nota (void)."""
+    conditions: list[str] = []
+    params: list[Any] = []
+    if start_date:
+        s_ts = f"{start_date} 00:00:00" if len(start_date.strip()) == 10 else start_date.strip()
+        conditions.append("r.created_at >= ?")
+        params.append(s_ts)
+    if end_date:
+        e_ts = f"{end_date} 23:59:59" if len(end_date.strip()) == 10 else end_date.strip()
+        conditions.append("r.created_at <= ?")
+        params.append(e_ts)
+
+    where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    sql = f"""
+        SELECT
+            r.*,
+            t.nomor_struk,
+            t.metode_bayar,
+            u.nama AS operator_nama,
+            ua.nama AS approver_nama
+        FROM returns r
+        JOIN transactions t ON t.id = r.transaction_id
+        JOIN users u ON u.id = r.user_id
+        LEFT JOIN users ua ON ua.id = r.authorized_by
+        {where_sql}
+        ORDER BY r.created_at DESC, r.id DESC
+        LIMIT ?;
+    """
+    params.append(max(1, int(limit)))
+
+    with closing(database.get_connection(db_path)) as conn:
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+

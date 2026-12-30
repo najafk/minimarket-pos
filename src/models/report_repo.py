@@ -72,7 +72,16 @@ def get_sales_summary(
                 ) AS piutang_baru,
                 COALESCE(SUM(sisa_utang), 0.0) AS sisa_piutang_periode
             FROM transactions
-            WHERE created_at BETWEEN ? AND ?;
+            WHERE COALESCE(is_void, 0) = 0 AND created_at BETWEEN ? AND ?;
+            """,
+            (start_ts, end_ts),
+        ).fetchone()
+
+        void_stats = conn.execute(
+            """
+            SELECT COUNT(*) AS total_void
+            FROM transactions
+            WHERE COALESCE(is_void, 0) = 1 AND created_at BETWEEN ? AND ?;
             """,
             (start_ts, end_ts),
         ).fetchone()
@@ -80,12 +89,32 @@ def get_sales_summary(
         item_stats = conn.execute(
             """
             SELECT
-                COALESCE(SUM((ti.harga_jual_saat_itu - ti.harga_beli_saat_itu) * ti.qty), 0.0)
-                    AS gross_margin_before_discount,
                 COALESCE(SUM(ti.harga_beli_saat_itu * ti.qty), 0.0) AS total_hpp
             FROM transaction_items ti
             JOIN transactions t ON t.id = ti.transaction_id
-            WHERE t.created_at BETWEEN ? AND ?;
+            WHERE COALESCE(t.is_void, 0) = 0 AND t.created_at BETWEEN ? AND ?;
+            """,
+            (start_ts, end_ts),
+        ).fetchone()
+
+        return_stats = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(total_refund), 0.0) AS total_retur,
+                COALESCE(SUM(refund_tunai), 0.0) AS total_refund_tunai,
+                COALESCE(SUM(potong_utang), 0.0) AS total_potong_utang
+            FROM returns
+            WHERE tipe = 'retur' AND created_at BETWEEN ? AND ?;
+            """,
+            (start_ts, end_ts),
+        ).fetchone()
+
+        return_hpp_stats = conn.execute(
+            """
+            SELECT COALESCE(SUM(ri.harga_beli_saat_itu * ri.qty), 0.0) AS returned_hpp
+            FROM return_items ri
+            JOIN returns r ON r.id = ri.return_id
+            WHERE r.tipe = 'retur' AND r.created_at BETWEEN ? AND ?;
             """,
             (start_ts, end_ts),
         ).fetchone()
@@ -100,15 +129,22 @@ def get_sales_summary(
         ).fetchone()
 
     total_transaksi = int(trx_stats["total_transaksi"])
-    total_omzet = round(float(trx_stats["total_omzet"]), 2)
+    total_void = int(void_stats["total_void"])
+    total_retur = round(float(return_stats["total_retur"]), 2)
+    total_refund_tunai = round(float(return_stats["total_refund_tunai"]), 2)
+    total_potong_utang = round(float(return_stats["total_potong_utang"]), 2)
+
+    gross_omzet = round(float(trx_stats["total_omzet"]), 2)
+    total_omzet = round(gross_omzet - total_retur, 2)
     total_diskon = round(float(trx_stats["total_diskon"]), 2)
-    kas_masuk_penjualan = round(float(trx_stats["kas_masuk_penjualan"]), 2)
-    piutang_baru = round(float(trx_stats["piutang_baru"]), 2)
+    kas_masuk_penjualan = round(float(trx_stats["kas_masuk_penjualan"]) - total_refund_tunai, 2)
+    piutang_baru = round(max(0.0, float(trx_stats["piutang_baru"]) - total_potong_utang), 2)
     sisa_piutang_periode = round(float(trx_stats["sisa_piutang_periode"]), 2)
 
-    gross_margin_before_discount = float(item_stats["gross_margin_before_discount"])
-    total_hpp = round(float(item_stats["total_hpp"]), 2)
-    estimasi_laba_kotor = round(gross_margin_before_discount - total_diskon, 2)
+    gross_hpp = round(float(item_stats["total_hpp"]), 2)
+    returned_hpp = round(float(return_hpp_stats["returned_hpp"]), 2)
+    total_hpp = round(max(0.0, gross_hpp - returned_hpp), 2)
+    estimasi_laba_kotor = round(total_omzet - total_hpp, 2)
 
     kas_masuk_piutang = round(float(debt_stats["kas_masuk_piutang"]), 2)
     kas_masuk = round(kas_masuk_penjualan + kas_masuk_piutang, 2)
@@ -117,6 +153,9 @@ def get_sales_summary(
         "start_date": start_label,
         "end_date": end_label,
         "total_transaksi": total_transaksi,
+        "total_void": total_void,
+        "total_retur": total_retur,
+        "total_refund_tunai": total_refund_tunai,
         "total_omzet": total_omzet,
         "total_diskon": total_diskon,
         "total_hpp": total_hpp,
@@ -135,7 +174,7 @@ def get_top_products(
     limit: int = 10,
     db_path: DbPath = None,
 ) -> list[dict]:
-    """Mengambil daftar produk terlaris berdasarkan total qty dan omzet."""
+    """Mengambil daftar produk terlaris berdasarkan total qty bersih (setelah retur & tanpa void)."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit harus berupa bilangan bulat lebih besar dari 0.")
 
@@ -149,15 +188,56 @@ def get_top_products(
                 p.barcode,
                 p.nama,
                 p.satuan,
-                ROUND(SUM(ti.qty), 4) AS total_qty,
-                ROUND(SUM(ti.subtotal), 2) AS total_omzet,
-                ROUND(SUM((ti.harga_jual_saat_itu - ti.harga_beli_saat_itu) * ti.qty), 2)
-                    AS estimasi_laba_kotor
+                ROUND(
+                    SUM(
+                        ti.qty - COALESCE(
+                            (
+                                SELECT SUM(ri.qty)
+                                FROM return_items ri
+                                JOIN returns r ON r.id = ri.return_id
+                                WHERE ri.transaction_item_id = ti.id AND r.tipe = 'retur'
+                            ),
+                            0.0
+                        )
+                    ),
+                    4
+                ) AS total_qty,
+                ROUND(
+                    SUM(
+                        ti.subtotal - COALESCE(
+                            (
+                                SELECT SUM(ri.subtotal)
+                                FROM return_items ri
+                                JOIN returns r ON r.id = ri.return_id
+                                WHERE ri.transaction_item_id = ti.id AND r.tipe = 'retur'
+                            ),
+                            0.0
+                        )
+                    ),
+                    2
+                ) AS total_omzet,
+                ROUND(
+                    SUM(
+                        (ti.harga_jual_saat_itu - ti.harga_beli_saat_itu) * (
+                            ti.qty - COALESCE(
+                                (
+                                    SELECT SUM(ri.qty)
+                                    FROM return_items ri
+                                    JOIN returns r ON r.id = ri.return_id
+                                    WHERE ri.transaction_item_id = ti.id AND r.tipe = 'retur'
+                                ),
+                                0.0
+                            )
+                        )
+                    ),
+                    2
+                ) AS estimasi_laba_kotor
             FROM transaction_items ti
             JOIN transactions t ON t.id = ti.transaction_id
             JOIN products p ON p.id = ti.product_id
-            WHERE t.created_at BETWEEN ? AND ?
+            WHERE COALESCE(t.is_void, 0) = 0 AND t.created_at BETWEEN ? AND ?
             GROUP BY p.id, p.barcode, p.nama, p.satuan
+            HAVING total_qty > 0
             ORDER BY total_qty DESC, total_omzet DESC
             LIMIT ?;
             """,
@@ -172,7 +252,7 @@ def list_transactions(
     limit: int = 200,
     db_path: DbPath = None,
 ) -> list[dict]:
-    """Mengambil daftar transaksi pada rentang tanggal untuk riwayat & cetak ulang struk."""
+    """Mengambil daftar transaksi pada rentang tanggal beserta status void & total retur."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit harus berupa bilangan bulat lebih besar dari 0.")
 
@@ -183,7 +263,15 @@ def list_transactions(
             SELECT
                 t.*,
                 u.nama AS kasir_nama,
-                c.nama AS customer_nama
+                c.nama AS customer_nama,
+                COALESCE(
+                    (
+                        SELECT SUM(r.total_refund)
+                        FROM returns r
+                        WHERE r.transaction_id = t.id AND r.tipe = 'retur'
+                    ),
+                    0.0
+                ) AS total_retur
             FROM transactions t
             JOIN users u ON u.id = t.user_id
             LEFT JOIN customers c ON c.id = t.customer_id
@@ -194,4 +282,5 @@ def list_transactions(
             (start_ts, end_ts, limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
 

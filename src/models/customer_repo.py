@@ -155,12 +155,12 @@ def update_customer(customer_id: int, db_path: DbPath = None, **fields: Any) -> 
 
 
 def get_unpaid_transactions(customer_id: int, db_path: DbPath = None) -> list[dict]:
-    """Mengambil daftar nota milik pelanggan yang masih memiliki ``sisa_utang > 0``."""
+    """Mengambil daftar nota milik pelanggan yang masih memiliki ``sisa_utang > 0`` dan tidak di-void."""
     with closing(database.get_connection(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE customer_id = ? AND sisa_utang > 0
+            WHERE customer_id = ? AND sisa_utang > 0 AND COALESCE(is_void, 0) = 0
             ORDER BY created_at ASC, id ASC;
             """,
             (customer_id,),

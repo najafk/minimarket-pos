@@ -428,6 +428,102 @@ def run_tests() -> None:
             f"(Import 10k: {t_import:.2f}s, Render semua tab + cari: {t_ui_elapsed:.2f}s)"
         )
 
+        # 11. Uji v1.5.1: Tahan Nota (Hold/Recall F4/F5), Retur Sebagian (Stok & Kas/Utang), & Void Nota
+        from datetime import date
+        from src.models import hold_repo
+        from src.ui.return_dialogs import ReturnItemsDialog, VoidTransactionDialog
+
+        kopi_now = product_repo.get_by_barcode("PDF-8991")
+        assert kopi_now is not None
+        stok_kopi_awal = float(kopi_now["stok"])
+
+        # A. Hold & Recall Cart di PosView
+        win.switch_page("pos")
+        win.pos_view._add_product_to_cart(kopi_now, add_qty=3.0)
+        assert len(win.pos_view._cart) == 1
+        saved_hold = hold_repo.hold_cart(
+            user_id=wizard.created_user["id"],
+            items=win.pos_view._cart,
+            diskon=500.0,
+            catatan="Ibu Baju Merah",
+        )
+        win.pos_view._reset_cart()
+        win.pos_view._update_hold_badge()
+        assert hold_repo.count_held_carts() == 1
+        assert "(1)" in win.pos_view.recall_btn.text()
+
+        # Recall kembali ke keranjang -> item & diskon kembali, hold terhapus
+        assert win.pos_view._restore_held_cart(saved_hold) is True
+        assert len(win.pos_view._cart) == 1
+        assert float(win.pos_view._cart[0]["qty"]) == 3.0
+        assert float(win.pos_view.diskon_spin.value()) == 500.0
+        assert hold_repo.count_held_carts() == 0
+        win.pos_view._reset_cart()
+
+        # B. Transaksi Tunai -> Retur Sebagian (2 dari 5 pcs) -> cek stok kembali & laporan omzet bersih
+        today_str = date.today().isoformat()
+        summary_before = report_repo.get_sales_summary(today_str, today_str)
+
+        trx_ret_src = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kopi_now["id"], "qty": 5.0}],
+            metode_bayar="tunai",
+            bayar=10000.0,
+        )
+        assert float(product_repo.get_product(kopi_now["id"])["stok"]) == stok_kopi_awal - 5.0
+
+        ret_res = transaction_repo.create_return(
+            transaction_id=trx_ret_src["id"],
+            items_to_return=[
+                {"transaction_item_id": trx_ret_src["items"][0]["id"], "qty": 2.0}
+            ],
+            alasan="Kemasan sobek 2 pcs",
+            user_id=wizard.created_user["id"],
+            authorized_by=wizard.created_user["id"],
+        )
+        assert ret_res["total_refund"] == 4000.0 and ret_res["refund_tunai"] == 4000.0
+        assert float(product_repo.get_product(kopi_now["id"])["stok"]) == stok_kopi_awal - 3.0
+
+        # C. Transaksi Bon -> Void Penuh -> cek stok utuh kembali & utang pelanggan berkurang kembali
+        cust_before = customer_repo.get_customer(cust["id"])
+        assert cust_before is not None
+        utang_awal = float(cust_before["total_utang"])
+
+        trx_void_src = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[{"product_id": kopi_now["id"], "qty": 4.0}],
+            metode_bayar="bon",
+            bayar=0.0,
+            customer_id=cust["id"],
+        )
+        assert float(customer_repo.get_customer(cust["id"])["total_utang"]) == round(utang_awal + 8000.0, 2)
+
+        void_res = transaction_repo.void_transaction(
+            transaction_id=trx_void_src["id"],
+            alasan="Salah scan kasir",
+            user_id=wizard.created_user["id"],
+            authorized_by=wizard.created_user["id"],
+        )
+        assert void_res["potong_utang"] == 8000.0 and void_res["refund_tunai"] == 0.0
+        assert float(product_repo.get_product(kopi_now["id"])["stok"]) == stok_kopi_awal - 3.0
+        assert float(customer_repo.get_customer(cust["id"])["total_utang"]) == utang_awal
+
+        # Verifikasi laporan bersih: hanya +3 pcs (Rp 6.000) yang masuk omzet bersih, void=1, retur=4000
+        summary_after = report_repo.get_sales_summary(today_str, today_str)
+        assert round(summary_after["total_omzet"] - summary_before["total_omzet"], 2) == 6000.0
+        assert summary_after["total_void"] == 1
+        assert summary_after["total_retur"] == 4000.0
+
+        # Verifikasi dialog UI Retur/Void & Tab Riwayat Retur di ReportsView terbuka mulus
+        win.switch_page("reports")
+        assert win.reports_view is not None
+        assert win.reports_view.returns_table.rowCount() >= 2
+        ret_dlg = ReturnItemsDialog(trx_ret_src["id"], wizard.created_user, wizard.created_user["id"])
+        ret_dlg.close()
+        void_dlg = VoidTransactionDialog(trx_ret_src["id"], wizard.created_user, wizard.created_user["id"])
+        void_dlg.close()
+        print("[PASS] 11. Hold/Recall Nota (F4/F5), Retur Sebagian, Void Nota (stok & utang akurat), & Laporan v1.5.1 lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -437,7 +533,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 10 PENGUJIAN FRESH INSTALL, UI, LACI KASIR, PDF, & STRESS TEST 10.000 BARANG LULUS 100%!")
+    print("\nSEMUA 11 PENGUJIAN (TERMASUK HOLD, RETUR, VOID v1.5.1 & STRESS TEST 10.000 BARANG) LULUS 100%!")
 
 
 if __name__ == "__main__":

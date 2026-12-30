@@ -286,7 +286,7 @@ class MainWindow(QMainWindow):
 
         self.reports_view: Optional[ReportsView] = None
         if self.is_admin:
-            self.reports_view = ReportsView()
+            self.reports_view = ReportsView(current_user=self.current_user)
             self._register_page(
                 "reports", "Laporan && Backup", self.reports_view, ribbon_layout
             )
@@ -331,7 +331,7 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(
             f"Operator: {self.current_user['nama']} ({role_text})  |  "
             f"Perangkat: {mode_text} ({self.printer_config.get('paper_width', 58)}mm • {hw_label})  |  "
-            "F1: Cari  •  F2: Qty  •  F8: Simpan  •  F9: Cetak Ulang  •  F10: Buka Laci"
+            "F1: Cari • F2: Qty • F4: Tahan • F5: Panggil • F6: Retur/Void • F8: Simpan • F10: Laci"
         )
 
     def _register_page(
@@ -364,6 +364,9 @@ class MainWindow(QMainWindow):
         self.home_view.navigate_requested.connect(self.switch_page)
         self.pos_view.navigate_requested.connect(self.switch_page)
         self.pos_view.transaction_completed.connect(self._on_transaction_completed)
+        self.pos_view.return_completed.connect(
+            lambda: self._mark_dirty("home", "products", "debt", "stock", "reports")
+        )
         self.pos_view.reprint_requested.connect(self._on_reprint_last_receipt)
         self.pos_view.open_drawer_requested.connect(self._on_open_cash_drawer)
         self.debt_view.debt_changed.connect(self._on_debt_changed)
@@ -379,6 +382,9 @@ class MainWindow(QMainWindow):
         if self.reports_view is not None:
             self.reports_view.reprint_transaction_requested.connect(
                 self._on_reprint_specific_transaction
+            )
+            self.reports_view.transactions_changed.connect(
+                lambda: self._mark_dirty("home", "pos", "products", "debt", "stock")
             )
 
         if self.settings_view is not None:

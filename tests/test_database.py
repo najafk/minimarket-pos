@@ -19,6 +19,9 @@ EXPECTED_TABLES = {
     "transaction_items",
     "debt_payments",
     "stock_movements",
+    "held_carts",
+    "returns",
+    "return_items",
 }
 
 
@@ -96,6 +99,10 @@ class TestDatabase(unittest.TestCase):
                 ).fetchall()
             }
             self.assertEqual(tables, EXPECTED_TABLES)
+            self.assertEqual(
+                conn.execute("PRAGMA user_version;").fetchone()[0],
+                database.SCHEMA_VERSION,
+            )
 
             products_cols = {
                 row["name"]: row["type"]
@@ -111,6 +118,43 @@ class TestDatabase(unittest.TestCase):
             }
             self.assertIn("limit_utang", customers_cols)
             self.assertIn("total_utang", customers_cols)
+
+            trx_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(transactions);").fetchall()
+            }
+            for col in ("is_void", "void_reason", "voided_at", "voided_by"):
+                self.assertIn(col, trx_cols)
+
+    def test_legacy_db_migration_preserves_data(self) -> None:
+        """Memastikan database lama (v1.4.0 tanpa kolom void/tabel retur) bermigrasi aman."""
+        legacy_db = Path(self._tmpdir.name) / "legacy_v140.db"
+        with closing(database.get_connection(legacy_db)) as conn:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, nama TEXT NOT NULL, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL);"
+                )
+                conn.execute(
+                    "CREATE TABLE transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, nomor_struk TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL, customer_id INTEGER, subtotal REAL NOT NULL, diskon REAL DEFAULT 0, total_harga REAL NOT NULL, bayar REAL DEFAULT 0, kembalian REAL DEFAULT 0, sisa_utang REAL DEFAULT 0, metode_bayar TEXT NOT NULL, status_bayar TEXT NOT NULL, created_at TEXT);"
+                )
+                conn.execute(
+                    "INSERT INTO users (nama, username, password_hash, role) VALUES ('Admin', 'admin', 'h', 'admin');"
+                )
+                conn.execute(
+                    "INSERT INTO transactions (nomor_struk, user_id, subtotal, total_harga, bayar, metode_bayar, status_bayar) VALUES ('TRX-OLD-0001', 1, 10000, 10000, 10000, 'tunai', 'lunas');"
+                )
+
+        database.init_db(legacy_db)
+        with closing(database.get_connection(legacy_db)) as conn:
+            row = conn.execute(
+                "SELECT nomor_struk, is_void FROM transactions WHERE nomor_struk = 'TRX-OLD-0001';"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["is_void"], 0)
+            self.assertEqual(
+                conn.execute("PRAGMA user_version;").fetchone()[0],
+                database.SCHEMA_VERSION,
+            )
 
     def test_check_constraints_cascade_and_decimal_values(self) -> None:
         database.init_db(self.db_path)

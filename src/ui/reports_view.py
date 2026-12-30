@@ -4,10 +4,11 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDateEdit,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -25,7 +26,19 @@ from PySide6.QtWidgets import (
 
 from src import database
 from src.models import report_repo, transaction_repo
-from src.ui.styles import format_qty, format_rupiah
+from src.ui.return_dialogs import (
+    ReturnItemsDialog,
+    VoidTransactionDialog,
+    require_admin_authorization,
+)
+from src.ui.styles import (
+    COLOR_STOCK_LOW_BG,
+    COLOR_STOCK_LOW_FG,
+    COLOR_STOCK_OUT_BG,
+    COLOR_STOCK_OUT_FG,
+    format_qty,
+    format_rupiah,
+)
 
 
 class _MetricCard(QFrame):
@@ -72,13 +85,20 @@ class _MetricCard(QFrame):
 
 
 class ReportsView(QWidget):
-    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Produk Terlaris, Riwayat Nota, & Backup."""
+    """Halaman Laporan Penjualan, Estimasi Laba Kotor, Produk Terlaris, Riwayat Nota, Retur/Void, & Backup."""
 
     reprint_transaction_requested = Signal(dict)
+    transactions_changed = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        current_user: dict | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.current_user = current_user or {"id": 1, "role": "admin", "nama": "Admin"}
         self._trx_rows: list[dict] = []
+        self._return_rows: list[dict] = []
         self._build_ui()
         self.refresh_data()
 
@@ -90,11 +110,11 @@ class ReportsView(QWidget):
         # === Header ===
         header_row = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("Laporan Penjualan & Backup Database")
+        title = QLabel("Laporan Penjualan, Retur/Void & Backup Database")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Ringkasan omzet, estimasi laba kotor berbasis snapshot HPP, "
-            "kas masuk vs piutang baru, produk terlaris, riwayat nota, dan backup 1-klik."
+            "Ringkasan omzet bersih, estimasi laba kotor berbasis snapshot HPP, "
+            "kas masuk vs piutang baru, produk terlaris, riwayat nota/retur/void, dan backup 1-klik."
         )
         subtitle.setObjectName("MutedLabel")
         title_box.addWidget(title)
@@ -156,7 +176,7 @@ class ReportsView(QWidget):
         kpi_grid.setSpacing(10)
 
         self.card_transaksi = _MetricCard("TOTAL TRANSAKSI", "#2563EB")
-        self.card_omzet = _MetricCard("TOTAL OMZET", "#0D9488")
+        self.card_omzet = _MetricCard("TOTAL OMZET BERSIH", "#0D9488")
         self.card_laba = _MetricCard("ESTIMASI LABA KOTOR", "#16A34A")
         self.card_kas_piutang = _MetricCard("KAS MASUK vs PIUTANG BARU", "#D97706")
 
@@ -166,7 +186,7 @@ class ReportsView(QWidget):
         kpi_grid.addWidget(self.card_kas_piutang, 0, 3)
         layout.addLayout(kpi_grid)
 
-        # === Tab Produk Terlaris & Riwayat Transaksi ===
+        # === Tab Produk Terlaris, Riwayat Transaksi, & Riwayat Retur/Void ===
         self.tabs = QTabWidget()
 
         # Tab 1: Produk Terlaris
@@ -194,28 +214,41 @@ class ReportsView(QWidget):
         )
         self.top_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.top_table.verticalHeader().setVisible(False)
+        self.top_table.verticalHeader().setDefaultSectionSize(30)
         self.top_table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch
         )
-        for col in (0, 1, 3, 4, 5, 6):
+        for col, w in ((0, 42), (1, 118), (3, 68), (4, 110), (5, 115), (6, 125)):
             self.top_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.top_table.setColumnWidth(col, w)
         top_layout.addWidget(self.top_table, 1)
 
-        # Tab 2: Riwayat Transaksi & Cetak Ulang
+        # Tab 2: Riwayat Transaksi, Cetak Ulang, Retur & Void
         trx_tab = QWidget()
         trx_layout = QVBoxLayout(trx_tab)
         trx_layout.setContentsMargins(10, 10, 10, 10)
         trx_layout.setSpacing(8)
 
         trx_bar = QHBoxLayout()
-        trx_hint = QLabel("Pilih nota transaksi lalu klik Cetak Ulang Struk jika diperlukan.")
+        trx_hint = QLabel("Pilih nota transaksi untuk cetak ulang struk, retur barang, atau batal nota (void).")
         trx_hint.setObjectName("MutedLabel")
-        self.reprint_trx_btn = QPushButton("Cetak Ulang Struk Terpilih")
+        self.retur_trx_btn = QPushButton("Retur Barang")
+        self.retur_trx_btn.setObjectName("WarningButton")
+        self.retur_trx_btn.clicked.connect(self._handle_return_selected)
+
+        self.void_trx_btn = QPushButton("Batal Nota (Void)")
+        self.void_trx_btn.setObjectName("DangerButton")
+        self.void_trx_btn.clicked.connect(self._handle_void_selected)
+
+        self.reprint_trx_btn = QPushButton("Cetak Ulang Struk")
         self.reprint_trx_btn.setObjectName("PrimaryButton")
         self.reprint_trx_btn.clicked.connect(self._handle_reprint_selected)
+
         trx_bar.addWidget(trx_hint, 1)
+        trx_bar.addWidget(self.retur_trx_btn)
+        trx_bar.addWidget(self.void_trx_btn)
         trx_bar.addWidget(self.reprint_trx_btn)
         trx_layout.addLayout(trx_bar)
 
@@ -241,17 +274,57 @@ class ReportsView(QWidget):
         )
         self.trx_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.trx_table.verticalHeader().setVisible(False)
+        self.trx_table.verticalHeader().setDefaultSectionSize(30)
         self.trx_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Stretch
         )
-        for col in (1, 2, 3, 4, 5, 6, 7):
+        for col, w in ((1, 138), (2, 100), (3, 125), (4, 72), (5, 115), (6, 110), (7, 100)):
             self.trx_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
+                col, QHeaderView.ResizeMode.Interactive
             )
+            self.trx_table.setColumnWidth(col, w)
         trx_layout.addWidget(self.trx_table, 1)
+
+        # Tab 3: Riwayat Retur & Void
+        ret_tab = QWidget()
+        ret_layout = QVBoxLayout(ret_tab)
+        ret_layout.setContentsMargins(10, 10, 10, 10)
+        self.returns_table = QTableWidget(0, 8)
+        self.returns_table.setHorizontalHeaderLabels(
+            [
+                "No. Retur / Void",
+                "Tipe",
+                "No. Struk Asal",
+                "Waktu",
+                "Alasan",
+                "Total Refund",
+                "Potong Utang",
+                "Refund Kas",
+            ]
+        )
+        self.returns_table.setAlternatingRowColors(True)
+        self.returns_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.returns_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.returns_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.returns_table.verticalHeader().setVisible(False)
+        self.returns_table.verticalHeader().setDefaultSectionSize(30)
+        self.returns_table.horizontalHeader().setSectionResizeMode(
+            4, QHeaderView.ResizeMode.Stretch
+        )
+        for col, w in ((0, 135), (1, 68), (2, 135), (3, 132), (5, 105), (6, 100), (7, 100)):
+            self.returns_table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive
+            )
+            self.returns_table.setColumnWidth(col, w)
+        ret_layout.addWidget(self.returns_table, 1)
 
         self.tabs.addTab(top_tab, "Produk Terlaris")
         self.tabs.addTab(trx_tab, "Riwayat Transaksi (0)")
+        self.tabs.addTab(ret_tab, "Riwayat Retur & Void (0)")
         layout.addWidget(self.tabs, 1)
 
         self.db_info_label = QLabel(f"Lokasi Database Aktif: {database.DB_PATH}")
@@ -278,7 +351,7 @@ class ReportsView(QWidget):
         self.refresh_data()
 
     def refresh_data(self) -> None:
-        """Memuat ulang ringkasan penjualan, produk terlaris, dan riwayat nota."""
+        """Memuat ulang ringkasan penjualan, produk terlaris, riwayat nota, & riwayat retur/void."""
         self.db_info_label.setText(f"Lokasi Database Aktif: {database.DB_PATH}")
         start_str = self.start_date_edit.date().toString("yyyy-MM-dd")
         end_str = self.end_date_edit.date().toString("yyyy-MM-dd")
@@ -295,21 +368,28 @@ class ReportsView(QWidget):
             summary = report_repo.get_sales_summary(start_str, end_str)
             top_products = report_repo.get_top_products(start_str, end_str, limit=15)
             transactions = report_repo.list_transactions(start_str, end_str, limit=200)
+            returns_rows = transaction_repo.list_returns(start_str, end_str, limit=200)
         except Exception as exc:  # pragma: no cover
             QMessageBox.critical(self, "Gagal Memuat Laporan", str(exc))
             return
 
+        void_note = f"  |  Void: {summary['total_void']}" if summary.get("total_void", 0) > 0 else ""
+        retur_note = (
+            f"  |  Retur: {format_rupiah(summary['total_retur'])}"
+            if summary.get("total_retur", 0.0) > 0
+            else ""
+        )
         self.card_transaksi.set_data(
             f"{summary['total_transaksi']} nota",
-            f"Total Diskon: {format_rupiah(summary['total_diskon'])}",
+            f"Diskon: {format_rupiah(summary['total_diskon'])}{void_note}",
         )
         self.card_omzet.set_data(
             format_rupiah(summary["total_omzet"]),
-            f"Total HPP: {format_rupiah(summary['total_hpp'])}",
+            f"Total HPP: {format_rupiah(summary['total_hpp'])}{retur_note}",
         )
         self.card_laba.set_data(
             format_rupiah(summary["estimasi_laba_kotor"]),
-            "Dihitung dari snapshot HPP saat transaksi",
+            "Dihitung dari snapshot HPP (setelah retur & tanpa void)",
         )
         self.card_kas_piutang.set_data(
             format_rupiah(summary["kas_masuk"]),
@@ -321,72 +401,198 @@ class ReportsView(QWidget):
             ),
         )
 
-        self.top_table.setRowCount(len(top_products))
         bold_font = QFont()
         bold_font.setBold(True)
+        bg_out, fg_out = QColor(COLOR_STOCK_OUT_BG), QColor(COLOR_STOCK_OUT_FG)
+        bg_low, fg_low = QColor(COLOR_STOCK_LOW_BG), QColor(COLOR_STOCK_LOW_FG)
 
-        for idx, prod in enumerate(top_products):
-            qty_val = float(prod["total_qty"])
-            qty_text = format_qty(qty_val, 0 if qty_val.is_integer() else 1)
-            values = [
-                str(idx + 1),
-                prod.get("barcode") or "-",
-                prod["nama"],
-                prod["satuan"],
-                qty_text,
-                format_rupiah(prod["total_omzet"]),
-                format_rupiah(prod["estimasi_laba_kotor"]),
-            ]
-            for col_idx, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if col_idx in (0, 3):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                elif col_idx in (4, 5, 6):
-                    item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                if col_idx in (0, 5):
-                    item.setFont(bold_font)
-                self.top_table.setItem(idx, col_idx, item)
-            self.top_table.setRowHeight(idx, 32)
+        self.top_table.setUpdatesEnabled(False)
+        try:
+            self.top_table.setRowCount(len(top_products))
+            for idx, prod in enumerate(top_products):
+                qty_val = float(prod["total_qty"])
+                qty_text = format_qty(qty_val, 0 if qty_val.is_integer() else 1)
+                values = (
+                    str(idx + 1),
+                    prod.get("barcode") or "-",
+                    prod["nama"],
+                    prod["satuan"],
+                    qty_text,
+                    format_rupiah(prod["total_omzet"]),
+                    format_rupiah(prod["estimasi_laba_kotor"]),
+                )
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx in (0, 3):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    elif col_idx in (4, 5, 6):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if col_idx in (0, 5):
+                        item.setFont(bold_font)
+                    self.top_table.setItem(idx, col_idx, item)
+        finally:
+            self.top_table.setUpdatesEnabled(True)
 
         self._trx_rows = transactions
         self.tabs.setTabText(1, f"Riwayat Transaksi ({len(transactions)})")
-        self.trx_table.setRowCount(len(transactions))
-        for idx, trx in enumerate(transactions):
-            values = [
-                trx["nomor_struk"],
-                trx["created_at"],
-                trx.get("kasir_nama") or "-",
-                trx.get("customer_nama") or "Pelanggan Umum",
-                str(trx["metode_bayar"]).upper(),
-                str(trx["status_bayar"]).upper(),
-                format_rupiah(trx["total_harga"]),
-                format_rupiah(trx["sisa_utang"]),
-            ]
-            for col_idx, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if col_idx in (4, 5):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                elif col_idx in (6, 7):
-                    item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                if col_idx in (0, 6):
-                    item.setFont(bold_font)
-                self.trx_table.setItem(idx, col_idx, item)
-            self.trx_table.setRowHeight(idx, 30)
+        self.trx_table.setUpdatesEnabled(False)
+        try:
+            self.trx_table.setRowCount(len(transactions))
+            for idx, trx in enumerate(transactions):
+                is_void = int(trx.get("is_void", 0)) == 1
+                total_ret = float(trx.get("total_retur", 0.0))
+                if is_void:
+                    status_display = "VOID"
+                elif total_ret > 0:
+                    status_display = f"RETUR ({format_rupiah(total_ret)})"
+                else:
+                    status_display = str(trx["status_bayar"]).upper()
 
-    def _handle_reprint_selected(self) -> None:
+                values = (
+                    trx["nomor_struk"],
+                    trx["created_at"],
+                    trx.get("kasir_nama") or "-",
+                    trx.get("customer_nama") or "Pelanggan Umum",
+                    str(trx["metode_bayar"]).upper(),
+                    status_display,
+                    format_rupiah(trx["total_harga"]),
+                    format_rupiah(trx["sisa_utang"]),
+                )
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx in (4, 5):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    elif col_idx in (6, 7):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if col_idx in (0, 6):
+                        item.setFont(bold_font)
+                    if is_void:
+                        item.setBackground(bg_out)
+                        item.setForeground(fg_out)
+                    elif total_ret > 0:
+                        item.setBackground(bg_low)
+                        item.setForeground(fg_low)
+                    self.trx_table.setItem(idx, col_idx, item)
+        finally:
+            self.trx_table.setUpdatesEnabled(True)
+
+        self._return_rows = returns_rows
+        self.tabs.setTabText(2, f"Riwayat Retur && Void ({len(returns_rows)})")
+        self.returns_table.setUpdatesEnabled(False)
+        try:
+            self.returns_table.setRowCount(len(returns_rows))
+            for idx, ret in enumerate(returns_rows):
+                is_void_ret = str(ret["tipe"]) == "void"
+                values = (
+                    ret["nomor_retur"],
+                    str(ret["tipe"]).upper(),
+                    ret["nomor_struk"],
+                    ret["created_at"],
+                    ret["alasan"],
+                    format_rupiah(ret["total_refund"]),
+                    format_rupiah(ret["potong_utang"]),
+                    format_rupiah(ret["refund_tunai"]),
+                )
+                for col_idx, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    if col_idx == 1:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                        item.setFont(bold_font)
+                    elif col_idx in (5, 6, 7):
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if is_void_ret:
+                        item.setBackground(bg_out)
+                        item.setForeground(fg_out)
+                    else:
+                        item.setBackground(bg_low)
+                        item.setForeground(fg_low)
+                    self.returns_table.setItem(idx, col_idx, item)
+        finally:
+            self.returns_table.setUpdatesEnabled(True)
+
+    def _selected_transaction_summary(self) -> dict | None:
         row = self.trx_table.currentRow()
-        if not (0 <= row < len(self._trx_rows)):
+        if 0 <= row < len(self._trx_rows):
+            return self._trx_rows[row]
+        return None
+
+    def _handle_return_selected(self) -> None:
+        trx_summary = self._selected_transaction_summary()
+        if trx_summary is None:
             QMessageBox.information(
                 self,
                 "Pilih Transaksi",
                 "Pilih salah satu nota pada tabel Riwayat Transaksi terlebih dahulu.",
             )
             return
-        trx_summary = self._trx_rows[row]
+        if int(trx_summary.get("is_void", 0)) == 1:
+            QMessageBox.warning(
+                self,
+                "Nota Sudah Void",
+                f"Nota {trx_summary['nomor_struk']} sudah dibatalkan (VOID) dan tidak dapat diretur.",
+            )
+            return
+        auth_uid = require_admin_authorization(
+            self.current_user, f"Retur Nota {trx_summary['nomor_struk']}", parent=self
+        )
+        if auth_uid is None:
+            return
+        dlg = ReturnItemsDialog(
+            transaction_id=int(trx_summary["id"]),
+            current_user=self.current_user,
+            authorized_by=auth_uid,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_data()
+            self.transactions_changed.emit()
+
+    def _handle_void_selected(self) -> None:
+        trx_summary = self._selected_transaction_summary()
+        if trx_summary is None:
+            QMessageBox.information(
+                self,
+                "Pilih Transaksi",
+                "Pilih salah satu nota pada tabel Riwayat Transaksi terlebih dahulu.",
+            )
+            return
+        if int(trx_summary.get("is_void", 0)) == 1:
+            QMessageBox.warning(
+                self,
+                "Nota Sudah Void",
+                f"Nota {trx_summary['nomor_struk']} sudah dibatalkan (VOID).",
+            )
+            return
+        auth_uid = require_admin_authorization(
+            self.current_user, f"Batal Nota (Void) {trx_summary['nomor_struk']}", parent=self
+        )
+        if auth_uid is None:
+            return
+        dlg = VoidTransactionDialog(
+            transaction_id=int(trx_summary["id"]),
+            current_user=self.current_user,
+            authorized_by=auth_uid,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_data()
+            self.transactions_changed.emit()
+
+    def _handle_reprint_selected(self) -> None:
+        trx_summary = self._selected_transaction_summary()
+        if trx_summary is None:
+            QMessageBox.information(
+                self,
+                "Pilih Transaksi",
+                "Pilih salah satu nota pada tabel Riwayat Transaksi terlebih dahulu.",
+            )
+            return
         full_trx = transaction_repo.get_transaction(int(trx_summary["id"]))
         if full_trx is None:
             QMessageBox.warning(self, "Tidak Ditemukan", "Detail nota tidak ditemukan.")

@@ -20,6 +20,7 @@ PBKDF2_ALGORITHM: str = "sha256"
 PBKDF2_ITERATIONS: int = 100_000
 SALT_LENGTH: int = 16
 HASH_SCHEME: str = "pbkdf2_sha256"
+SCHEMA_VERSION: int = 2
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -88,6 +89,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         sisa_utang REAL NOT NULL DEFAULT 0,
         metode_bayar TEXT NOT NULL CHECK(metode_bayar IN ('tunai', 'qris', 'bon')),
         status_bayar TEXT NOT NULL CHECK(status_bayar IN ('lunas', 'sebagian', 'bon')),
+        is_void INTEGER NOT NULL DEFAULT 0 CHECK(is_void IN (0, 1)),
+        void_reason TEXT,
+        voided_at TEXT,
+        voided_by INTEGER REFERENCES users(id),
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
@@ -124,6 +129,47 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS held_carts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kode_hold TEXT UNIQUE NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+        catatan TEXT,
+        diskon REAL NOT NULL DEFAULT 0,
+        items_json TEXT NOT NULL,
+        total_estimasi REAL NOT NULL DEFAULT 0,
+        item_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS returns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nomor_retur TEXT UNIQUE NOT NULL,
+        transaction_id INTEGER NOT NULL REFERENCES transactions(id),
+        tipe TEXT NOT NULL CHECK(tipe IN ('retur', 'void')),
+        alasan TEXT NOT NULL,
+        total_refund REAL NOT NULL DEFAULT 0,
+        potong_utang REAL NOT NULL DEFAULT 0,
+        refund_tunai REAL NOT NULL DEFAULT 0,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        authorized_by INTEGER REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS return_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        return_id INTEGER NOT NULL REFERENCES returns(id) ON DELETE CASCADE,
+        transaction_item_id INTEGER NOT NULL REFERENCES transaction_items(id),
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        qty REAL NOT NULL,
+        harga_beli_saat_itu REAL NOT NULL,
+        harga_jual_saat_itu REAL NOT NULL,
+        subtotal REAL NOT NULL
+    );
+    """,
     "CREATE INDEX IF NOT EXISTS idx_products_nama ON products(nama);",
     "CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);",
     "CREATE INDEX IF NOT EXISTS idx_products_active_nama ON products(is_active, nama);",
@@ -136,6 +182,11 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer_id ON debt_payments(customer_id);",
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id);",
     "CREATE INDEX IF NOT EXISTS idx_stock_movements_created_at ON stock_movements(created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_held_carts_created_at ON held_carts(created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_returns_transaction_id ON returns(transaction_id);",
+    "CREATE INDEX IF NOT EXISTS idx_returns_created_at ON returns(created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items(return_id);",
+    "CREATE INDEX IF NOT EXISTS idx_return_items_trx_item_id ON return_items(transaction_item_id);",
 )
 
 
@@ -209,12 +260,38 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return hmac.compare_digest(candidate_dk, expected_dk)
 
 
+def _ensure_column(
+    conn: sqlite3.Connection,
+    table_name: str,
+    column_name: str,
+    column_def: str,
+) -> None:
+    """Menambahkan kolom baru secara aman pada database lama tanpa menghapus data."""
+    existing = {
+        row["name"]
+        for row in conn.execute(f'PRAGMA table_info("{table_name}");').fetchall()
+    }
+    if column_name not in existing:
+        conn.execute(f'ALTER TABLE "{table_name}" ADD COLUMN {column_name} {column_def};')
+
+
+def _run_migrations(conn: sqlite3.Connection) -> None:
+    """Menjalankan migrasi skema database versi-demi-versi secara idempoten (aman untuk DB lama)."""
+    # Migrasi v1 -> v2 (v1.5.1): kolom void pada tabel transactions (untuk DB eksisting v1.0-v1.4)
+    _ensure_column(conn, "transactions", "is_void", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "transactions", "void_reason", "TEXT")
+    _ensure_column(conn, "transactions", "voided_at", "TEXT")
+    _ensure_column(conn, "transactions", "voided_by", "INTEGER REFERENCES users(id)")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+
 def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
-    """Membuat seluruh 9 tabel skema database dan indeks pendukung secara idempoten."""
+    """Membuat seluruh tabel skema database, migrasi aman, dan indeks pendukung secara idempoten."""
     with closing(get_connection(db_path)) as conn:
         with conn:
             for statement in SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            _run_migrations(conn)
 
 
 def has_any_user(db_path: Optional[Union[str, Path]] = None) -> bool:
