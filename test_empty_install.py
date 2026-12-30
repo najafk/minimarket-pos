@@ -587,6 +587,106 @@ def run_tests() -> None:
         assert win.shift_view.history_table.rowCount() == 1
         print("[PASS] 12. Shift Kasir (Buka, Kas Masuk/Keluar/Setor, Rekonsiliasi Laci, Tutup, & X/Z Report v1.5.2) lulus")
 
+        # 13. Uji v1.5.3: Multi-Satuan (Pcs / Pack / Dus) & Konversi Stok Otomatis
+        mie_multi = product_repo.create_product(
+            nama="Mie Goreng Multi Satuan",
+            barcode="MIE-PCS-01",
+            satuan="pcs",
+            is_curah=0,
+            harga_beli=2500.0,
+            harga_jual=3200.0,
+            stok=100.0,
+            stok_minimum=10.0,
+        )
+        saved_units = product_repo.set_product_units(
+            mie_multi["id"],
+            [
+                {"nama_satuan": "pack", "konversi": 10, "barcode": "MIE-PACK-01", "harga_jual": 30000.0},
+                {"nama_satuan": "dus", "konversi": 40, "barcode": "MIE-DUS-01", "harga_jual": 112000.0},
+            ],
+        )
+        assert len(saved_units) == 2
+
+        # Scan barcode dus -> otomatis deteksi matched_unit = dus (konversi 40)
+        scanned_dus = product_repo.get_by_barcode("MIE-DUS-01")
+        assert scanned_dus is not None and scanned_dus["id"] == mie_multi["id"]
+        assert scanned_dus["matched_unit"] is not None
+        assert scanned_dus["matched_unit"]["nama_satuan"] == "dus"
+        dus_unit_id = scanned_dus["matched_unit"]["id"]
+
+        # Validasi barcode bentrok antar produk & satuan ditolak
+        try:
+            product_repo.create_product(nama="Produk Bentrok", barcode="MIE-DUS-01", satuan="pcs")
+            raise AssertionError("Seharusnya gagal jika barcode produk bentrok dengan barcode satuan!")
+        except ValueError:
+            pass
+
+        # POS: Scan 1 dus (Rp 112.000) + 3 pcs (Rp 9.600) dalam 1 keranjang = Rp 121.600 & potong 43 pcs
+        win.switch_page("pos")
+        win.pos_view._reset_cart()
+        win.pos_view.barcode_input.setText("MIE-DUS-01")
+        win.pos_view._handle_barcode_enter()
+        win.pos_view.barcode_input.setText("MIE-PCS-01")
+        win.pos_view.quick_qty_spin.setValue(3.0)
+        win.pos_view._handle_barcode_enter()
+        assert len(win.pos_view._cart) == 2
+        assert win.pos_view._current_subtotal() == 121_600.0
+
+        # Hold & Recall keranjang multi-satuan -> unit_id & subtotal tetap utuh
+        multi_hold = hold_repo.hold_cart(
+            user_id=wizard.created_user["id"],
+            items=win.pos_view._cart,
+            catatan="Warung Bu Siti",
+        )
+        win.pos_view._reset_cart()
+        assert win.pos_view._restore_held_cart(multi_hold) is True
+        assert len(win.pos_view._cart) == 2
+        assert win.pos_view._cart[0]["unit_id"] == dus_unit_id
+        assert win.pos_view._current_subtotal() == 121_600.0
+
+        # Checkout multi-satuan via create_transaction & cek stok + laba kotor + struk 58mm
+        summary_pre_multi = report_repo.get_sales_summary(today_str, today_str)
+        trx_multi = transaction_repo.create_transaction(
+            user_id=wizard.created_user["id"],
+            items=[
+                {"product_id": mie_multi["id"], "qty": 1.0, "unit_id": dus_unit_id},
+                {"product_id": mie_multi["id"], "qty": 3.0},
+            ],
+            metode_bayar="tunai",
+            bayar=150_000.0,
+        )
+        assert trx_multi["total_harga"] == 121_600.0
+        assert trx_multi["kembalian"] == 28_400.0
+        # Stok: 100 - 40 - 3 = 57 pcs
+        assert float(product_repo.get_product(mie_multi["id"])["stok"]) == 57.0
+        # Laba kotor transaksi ini: 121.600 - (43 * 2.500 = 107.500) = 14.100
+        summary_post_multi = report_repo.get_sales_summary(today_str, today_str)
+        assert round(summary_post_multi["total_omzet"] - summary_pre_multi["total_omzet"], 2) == 121_600.0
+        assert round(summary_post_multi["estimasi_laba_kotor"] - summary_pre_multi["estimasi_laba_kotor"], 2) == 14_100.0
+
+        # Struk harus mencetak "1 dus x 112.000" dan "3 pcs x 3.200"
+        multi_receipt = printer_service.format_receipt_text(trx_multi, trx_multi["items"], paper_width=58)
+        assert "1 dus x 112.000" in multi_receipt, f"Format struk dus tidak sesuai:\n{multi_receipt}"
+        assert "3 pcs x 3.200" in multi_receipt, f"Format struk pcs tidak sesuai:\n{multi_receipt}"
+
+        # StockView: Restok 2 dus (×40 = +80 pcs) dengan HPP baru Rp 96.000/dus -> HPP dasar Rp 2.400/pcs
+        win.switch_page("stock")
+        win.stock_view.barcode_input.setText("MIE-DUS-01")
+        win.stock_view._handle_barcode_lookup()
+        uid_sel, conv_sel, uname_sel = win.stock_view._current_unit_info()
+        assert uid_sel == dus_unit_id and conv_sel == 40.0 and uname_sel == "dus"
+        win.stock_view.qty_spin.setValue(2.0)
+        win.stock_view.update_hpp_cb.setChecked(True)
+        win.stock_view.new_hpp_spin.setValue(96_000.0)
+        win.stock_view.keterangan_input.setText("Restok Agen Mie")
+        win.stock_view._handle_submit()
+        mie_after_restock = product_repo.get_product(mie_multi["id"])
+        assert float(mie_after_restock["stok"]) == 137.0  # 57 + 80
+        assert float(mie_after_restock["harga_beli"]) == 2400.0  # 96.000 / 40
+
+        win.pos_view._reset_cart()
+        print("[PASS] 13. Multi-Satuan (Pcs/Pack/Dus, Scan Barcode Dus, Hold/Recall, Struk, Laba, & Restok HPP v1.5.3) lulus")
+
         win.close()
         win.deleteLater()
     finally:
@@ -596,7 +696,7 @@ def run_tests() -> None:
         if TEST_DIR.exists():
             shutil.rmtree(TEST_DIR)
 
-    print("\nSEMUA 12 PENGUJIAN (TERMASUK SHIFT KASIR v1.5.2, HOLD/RETUR/VOID v1.5.1, & STRESS 10.000 BARANG) LULUS 100%!")
+    print("\nSEMUA 13 PENGUJIAN (TERMASUK MULTI-SATUAN v1.5.3, SHIFT v1.5.2, HOLD/RETUR/VOID v1.5.1, & STRESS 10K) LULUS 100%!")
 
 
 if __name__ == "__main__":

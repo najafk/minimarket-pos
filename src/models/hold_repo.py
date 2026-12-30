@@ -53,9 +53,14 @@ def hold_cart(
             continue
         sub = round(float(item.get("subtotal", 0.0)), 2)
         subtotal_est += sub
+        unit_id_raw = item.get("unit_id")
+        unit_id_val = int(unit_id_raw) if unit_id_raw is not None else None
         serialized_items.append(
             {
                 "product_id": pid,
+                "unit_id": unit_id_val,
+                "unit_name": str(item.get("unit_name") or item.get("satuan") or "pcs"),
+                "unit_conversion": float(item.get("unit_conversion") or 1.0),
                 "barcode": str(item.get("barcode") or "-"),
                 "nama": str(item.get("nama") or ""),
                 "satuan": str(item.get("satuan") or "pcs"),

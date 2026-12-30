@@ -253,7 +253,7 @@ class SearchProductDialog(QDialog):
 
 
 class QuantityDialog(QDialog):
-    """Dialog input cepat qty (integer untuk barang biasa, desimal hingga 3 digit untuk curah)."""
+    """Dialog input cepat qty & pilih satuan (mendukung barang curah dan multi-satuan Pack/Dus)."""
 
     def __init__(
         self,
@@ -261,17 +261,21 @@ class QuantityDialog(QDialog):
         initial_qty: Optional[float] = None,
         max_qty: Optional[float] = None,
         title: str = "Input Qty Barang",
+        selected_unit_id: Optional[int] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.product = product
         self.is_curah = int(product["is_curah"]) == 1
         self.max_qty = float(product["stok"]) if max_qty is None else float(max_qty)
+        self._units = product_repo.get_product_units(int(product["id"]))
+        self._selected_unit_id = selected_unit_id
+        self.unit_combo: Optional[QComboBox] = None
 
         self.setWindowTitle(title)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(440)
         self._build_ui(initial_qty)
-        self._update_preview()
+        self._apply_unit_constraints(initial_qty=initial_qty)
 
     def _build_ui(self, initial_qty: Optional[float]) -> None:
         layout = QVBoxLayout(self)
@@ -301,7 +305,7 @@ class QuantityDialog(QDialog):
                 f"{format_rupiah(t['harga_satuan'])}"
                 for t in tiers
             )
-            tier_lbl = QLabel(f"Harga Grosir: {tier_desc}")
+            tier_lbl = QLabel(f"Harga Grosir ({self.product['satuan']}): {tier_desc}")
             tier_lbl.setStyleSheet(
                 f"background-color: {COLOR_STOCK_OK_BG}; color: {COLOR_STOCK_OK_FG}; "
                 "border-radius: 6px; padding: 6px 10px; font-weight: 600;"
@@ -312,6 +316,34 @@ class QuantityDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
 
+        if self._units:
+            self.unit_combo = QComboBox()
+            self.unit_combo.setMinimumHeight(34)
+            base_sat = str(self.product["satuan"])
+            self.unit_combo.addItem(
+                f"{base_sat} (satuan dasar — {format_rupiah(self.product['harga_jual'])})",
+                (None, 1.0, base_sat),
+            )
+            select_idx = 0
+            for u in self._units:
+                conv = float(u["konversi"])
+                conv_str = format_qty(conv, self.product["is_curah"])
+                label = (
+                    f"{u['nama_satuan']} (×{conv_str} {base_sat} — "
+                    f"{format_rupiah(u['harga_jual'])})"
+                )
+                self.unit_combo.addItem(label, (int(u["id"]), conv, str(u["nama_satuan"])))
+                if (
+                    self._selected_unit_id is not None
+                    and int(u["id"]) == int(self._selected_unit_id)
+                ):
+                    select_idx = self.unit_combo.count() - 1
+            self.unit_combo.setCurrentIndex(select_idx)
+            self.unit_combo.currentIndexChanged.connect(
+                lambda _idx: self._apply_unit_constraints(initial_qty=None)
+            )
+            form.addRow("Pilih Satuan:", self.unit_combo)
+
         self.qty_spin = FlexDoubleSpinBox()
         self.qty_spin.setMinimumHeight(40)
         spin_font = QFont()
@@ -319,30 +351,15 @@ class QuantityDialog(QDialog):
         spin_font.setBold(True)
         self.qty_spin.setFont(spin_font)
 
-        if self.is_curah:
-            upper = max(0.001, self.max_qty)
-            default_val = 1.0 if initial_qty is None else float(initial_qty)
-            default_val = min(upper, max(0.001, default_val))
-            self.qty_spin.setDecimals(3)
-            self.qty_spin.setRange(0.001, upper)
-            self.qty_spin.setSingleStep(0.25)
-            self.qty_spin.setSuffix(f" {self.product['satuan']}")
-            self.qty_spin.setValue(default_val)
-            qty_prompt = f"Berat / Volume ({self.product['satuan']}):"
-        else:
-            upper = max(1.0, float(int(self.max_qty)))
-            default_val = 1.0 if initial_qty is None else float(int(initial_qty))
-            default_val = min(upper, max(1.0, default_val))
-            self.qty_spin.setDecimals(0)
-            self.qty_spin.setRange(1.0, upper)
-            self.qty_spin.setSingleStep(1.0)
-            self.qty_spin.setSuffix(f" {self.product['satuan']}")
-            self.qty_spin.setValue(default_val)
-            qty_prompt = f"Jumlah ({self.product['satuan']}):"
+        self.qty_prompt_label = QLabel(
+            f"Berat / Volume ({self.product['satuan']}):"
+            if self.is_curah
+            else f"Jumlah ({self.product['satuan']}):"
+        )
 
         self.qty_spin.valueChanged.connect(self._update_preview)
-        self.qty_spin.enter_pressed.connect(self.accept)
-        form.addRow(qty_prompt, self.qty_spin)
+        self.qty_spin.enter_pressed.connect(self._handle_enter_accept)
+        form.addRow(self.qty_prompt_label, self.qty_spin)
         layout.addLayout(form)
 
         self.preview_label = QLabel("")
@@ -350,6 +367,7 @@ class QuantityDialog(QDialog):
             "background-color: #F8FAFC; border: 1px solid #CBD5E1; "
             "border-radius: 6px; padding: 8px 10px; font-weight: 600;"
         )
+        self.preview_label.setWordWrap(True)
         layout.addWidget(self.preview_label)
 
         btn_row = QHBoxLayout()
@@ -359,7 +377,7 @@ class QuantityDialog(QDialog):
         self.ok_btn = QPushButton("Terapkan (Enter)")
         self.ok_btn.setObjectName("PrimaryButton")
         self.ok_btn.setDefault(True)
-        self.ok_btn.clicked.connect(self.accept)
+        self.ok_btn.clicked.connect(self._handle_enter_accept)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.ok_btn)
         layout.addLayout(btn_row)
@@ -367,23 +385,95 @@ class QuantityDialog(QDialog):
         self.qty_spin.setFocus()
         self.qty_spin.selectAll()
 
+    def _current_unit_info(self) -> tuple[Optional[int], float, str]:
+        if self.unit_combo is not None:
+            data = self.unit_combo.currentData()
+            if isinstance(data, tuple) and len(data) == 3:
+                return data[0], float(data[1]), str(data[2])
+        return None, 1.0, str(self.product["satuan"])
+
+    def _apply_unit_constraints(self, initial_qty: Optional[float]) -> None:
+        unit_id, konversi, unit_name = self._current_unit_info()
+        is_decimal_unit = self.is_curah and unit_id is None
+        max_in_unit = self.max_qty / konversi if konversi > 0 else 0.0
+
+        self.qty_spin.blockSignals(True)
+        if is_decimal_unit:
+            can_buy = max_in_unit >= 0.001
+            upper = max(0.001, round(max_in_unit, 3))
+            default_val = 1.0 if initial_qty is None else float(initial_qty)
+            default_val = min(upper, max(0.001, default_val))
+            self.qty_spin.setDecimals(3)
+            self.qty_spin.setRange(0.001, upper)
+            self.qty_spin.setSingleStep(0.25)
+            self.qty_spin.setSuffix(f" {unit_name}")
+            self.qty_spin.setValue(default_val)
+            self.qty_prompt_label.setText(f"Berat / Volume ({unit_name}):")
+        else:
+            max_int = int(max_in_unit + 1e-9)
+            can_buy = max_int >= 1
+            upper = max(1.0, float(max_int))
+            default_val = 1.0 if initial_qty is None else float(int(round(initial_qty)))
+            default_val = min(upper, max(1.0, default_val))
+            self.qty_spin.setDecimals(0)
+            self.qty_spin.setRange(1.0, upper)
+            self.qty_spin.setSingleStep(1.0)
+            self.qty_spin.setSuffix(f" {unit_name}")
+            self.qty_spin.setValue(default_val)
+            self.qty_prompt_label.setText(f"Jumlah ({unit_name}):")
+        self.qty_spin.blockSignals(False)
+
+        self.qty_spin.setEnabled(can_buy)
+        self.ok_btn.setEnabled(can_buy)
+        if not can_buy:
+            self.preview_label.setText(
+                f"Stok tidak cukup untuk 1 {unit_name} "
+                f"(butuh {format_qty(konversi, self.product['is_curah'])} {self.product['satuan']}, "
+                f"tersedia {format_qty(self.max_qty, self.product['is_curah'])} {self.product['satuan']})."
+            )
+        else:
+            self._update_preview()
+
+    def _handle_enter_accept(self) -> None:
+        if self.ok_btn.isEnabled():
+            self.accept()
+
     def _update_preview(self) -> None:
+        if not self.ok_btn.isEnabled():
+            return
+        unit_id, konversi, unit_name = self._current_unit_info()
         qty = float(self.qty_spin.value())
         try:
             with closing(database.get_connection()) as conn:
-                priced = calculate_item_price(conn, int(self.product["id"]), qty)
-            status = "GROSIR" if priced["is_grosir"] else "Normal"
-            self.preview_label.setText(
-                f"Harga Satuan: {format_rupiah(priced['harga_satuan'])} ({status})  |  "
-                f"Subtotal: {format_rupiah(priced['subtotal'])}"
-            )
+                priced = calculate_item_price(
+                    conn, int(self.product["id"]), qty, unit_id=unit_id
+                )
+            if konversi != 1.0:
+                base_str = format_qty(priced["base_qty"], self.product["is_curah"])
+                self.preview_label.setText(
+                    f"Harga/{unit_name}: {format_rupiah(priced['harga_satuan'])} "
+                    f"(potong {base_str} {self.product['satuan']})  |  "
+                    f"Subtotal: {format_rupiah(priced['subtotal'])}"
+                )
+            else:
+                status = "GROSIR" if priced["is_grosir"] else "Normal"
+                self.preview_label.setText(
+                    f"Harga Satuan: {format_rupiah(priced['harga_satuan'])} ({status})  |  "
+                    f"Subtotal: {format_rupiah(priced['subtotal'])}"
+                )
         except ValueError as exc:
             self.preview_label.setText(str(exc))
 
+    def get_unit_id(self) -> Optional[int]:
+        """Mengembalikan ID satuan tambahan terpilih, atau None untuk satuan dasar."""
+        unit_id, _conv, _name = self._current_unit_info()
+        return unit_id
+
     def get_quantity(self) -> float:
         """Mengembalikan nilai qty final yang dipilih pengguna."""
+        unit_id, _conv, _name = self._current_unit_info()
         val = float(self.qty_spin.value())
-        return round(val, 3) if self.is_curah else float(int(round(val)))
+        return round(val, 3) if (self.is_curah and unit_id is None) else float(int(round(val)))
 
 
 class PaymentDialog(QDialog):

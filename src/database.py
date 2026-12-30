@@ -20,7 +20,7 @@ PBKDF2_ALGORITHM: str = "sha256"
 PBKDF2_ITERATIONS: int = 100_000
 SALT_LENGTH: int = 16
 HASH_SCHEME: str = "pbkdf2_sha256"
-SCHEMA_VERSION: int = 3
+SCHEMA_VERSION: int = 4
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -65,6 +65,17 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS product_units (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        nama_satuan TEXT NOT NULL,
+        konversi REAL NOT NULL CHECK(konversi > 0),
+        barcode TEXT UNIQUE,
+        harga_jual REAL NOT NULL DEFAULT 0,
+        UNIQUE(product_id, nama_satuan)
+    );
+    """,
+    """
     CREATE TABLE IF NOT EXISTS customers (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         nama TEXT NOT NULL,
@@ -104,7 +115,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         qty REAL NOT NULL,
         harga_beli_saat_itu REAL NOT NULL,
         harga_jual_saat_itu REAL NOT NULL,
-        subtotal REAL NOT NULL
+        subtotal REAL NOT NULL,
+        unit_name TEXT,
+        unit_qty REAL,
+        unit_conversion REAL NOT NULL DEFAULT 1.0
     );
     """,
     """
@@ -216,6 +230,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_products_active_stok ON products(is_active, stok, stok_minimum);",
     "CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id);",
     "CREATE INDEX IF NOT EXISTS idx_product_tiers_product_id ON product_tiers(product_id);",
+    "CREATE INDEX IF NOT EXISTS idx_product_units_product_id ON product_units(product_id);",
+    "CREATE INDEX IF NOT EXISTS idx_product_units_barcode ON product_units(barcode);",
     "CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);",
     "CREATE INDEX IF NOT EXISTS idx_transactions_customer_id ON transactions(customer_id);",
     "CREATE INDEX IF NOT EXISTS idx_transaction_items_transaction_id ON transaction_items(transaction_id);",
@@ -324,6 +340,17 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "transactions", "void_reason", "TEXT")
     _ensure_column(conn, "transactions", "voided_at", "TEXT")
     _ensure_column(conn, "transactions", "voided_by", "INTEGER REFERENCES users(id)")
+    # Migrasi v2 -> v3 (v1.5.2): watermark ID pada cashier_shifts
+    _ensure_column(conn, "cashier_shifts", "start_trx_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "cashier_shifts", "end_trx_id", "INTEGER")
+    _ensure_column(conn, "cashier_shifts", "start_debt_payment_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "cashier_shifts", "end_debt_payment_id", "INTEGER")
+    _ensure_column(conn, "cashier_shifts", "start_return_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "cashier_shifts", "end_return_id", "INTEGER")
+    # Migrasi v3 -> v4 (v1.5.3): snapshot multi-satuan pada transaction_items
+    _ensure_column(conn, "transaction_items", "unit_name", "TEXT")
+    _ensure_column(conn, "transaction_items", "unit_qty", "REAL")
+    _ensure_column(conn, "transaction_items", "unit_conversion", "REAL NOT NULL DEFAULT 1.0")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 

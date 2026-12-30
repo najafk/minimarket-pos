@@ -14,6 +14,7 @@ EXPECTED_TABLES = {
     "categories",
     "products",
     "product_tiers",
+    "product_units",
     "customers",
     "transactions",
     "transaction_items",

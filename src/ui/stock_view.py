@@ -116,9 +116,22 @@ class StockView(QWidget):
         self.tipe_combo.currentIndexChanged.connect(self._on_tipe_changed)
 
         self.qty_label = QLabel("Jumlah Masuk (Qty) *:")
+        qty_row = QHBoxLayout()
         self.qty_spin = FlexDoubleSpinBox()
         self.qty_spin.setRange(0.0, 1_000_000.0)
         self.qty_spin.setValue(1.0)
+        self.qty_spin.valueChanged.connect(self._update_conversion_preview)
+
+        self.unit_combo = QComboBox()
+        self.unit_combo.setMinimumWidth(170)
+        self.unit_combo.currentIndexChanged.connect(self._on_unit_changed)
+        qty_row.addWidget(self.qty_spin, 1)
+        qty_row.addWidget(QLabel("Satuan:"))
+        qty_row.addWidget(self.unit_combo)
+
+        self.unit_conversion_label = QLabel("")
+        self.unit_conversion_label.setObjectName("MutedLabel")
+        self.unit_conversion_label.setVisible(False)
 
         hpp_row = QHBoxLayout()
         self.update_hpp_cb = QCheckBox("Perbarui HPP (Harga Beli Baru):")
@@ -130,6 +143,7 @@ class StockView(QWidget):
         self.new_hpp_spin.setPrefix("Rp ")
         self.new_hpp_spin.setGroupSeparatorShown(True)
         self.new_hpp_spin.setEnabled(False)
+        self.new_hpp_spin.valueChanged.connect(self._update_conversion_preview)
         hpp_row.addWidget(self.update_hpp_cb)
         hpp_row.addWidget(self.new_hpp_spin, 1)
 
@@ -151,7 +165,8 @@ class StockView(QWidget):
         form_layout.addRow("Pilih Produk *:", self.product_combo)
         form_layout.addRow("Info Produk:", self.product_info_label)
         form_layout.addRow("Jenis Mutasi *:", self.tipe_combo)
-        form_layout.addRow(self.qty_label, self.qty_spin)
+        form_layout.addRow(self.qty_label, qty_row)
+        form_layout.addRow("", self.unit_conversion_label)
         form_layout.addRow("Update HPP:", hpp_row)
         form_layout.addRow("Keterangan:", self.keterangan_input)
         form_layout.addRow("", submit_row)
@@ -304,6 +319,36 @@ class StockView(QWidget):
             return None
         return self._products_cache.get(int(pid))
 
+    def _current_unit_info(self) -> tuple[Optional[int], float, str]:
+        data = self.unit_combo.currentData()
+        if isinstance(data, tuple) and len(data) == 3:
+            return data[0], float(data[1]), str(data[2])
+        prod = self._current_product()
+        return None, 1.0, str(prod["satuan"]) if prod else "pcs"
+
+    def _populate_unit_combo(
+        self,
+        prod: dict,
+        select_unit_id: Optional[int] = None,
+    ) -> None:
+        base_satuan = str(prod["satuan"])
+        units = product_repo.get_product_units(int(prod["id"]))
+
+        self.unit_combo.blockSignals(True)
+        self.unit_combo.clear()
+        self.unit_combo.addItem(f"{base_satuan} (satuan dasar)", (None, 1.0, base_satuan))
+        select_idx = 0
+        for u in units:
+            conv = float(u["konversi"])
+            conv_str = format_qty(conv, prod["is_curah"])
+            label = f"{u['nama_satuan']} (×{conv_str} {base_satuan})"
+            self.unit_combo.addItem(label, (int(u["id"]), conv, str(u["nama_satuan"])))
+            if select_unit_id is not None and int(u["id"]) == int(select_unit_id):
+                select_idx = self.unit_combo.count() - 1
+        self.unit_combo.setCurrentIndex(select_idx)
+        self.unit_combo.setEnabled(self.unit_combo.count() > 1)
+        self.unit_combo.blockSignals(False)
+
     def _open_product_picker(self) -> None:
         dialog = SearchProductDialog(
             initial_keyword=self.barcode_input.text().strip(),
@@ -322,6 +367,7 @@ class StockView(QWidget):
             self._open_product_picker()
             return
         product = product_repo.get_by_barcode(keyword, active_only=True)
+        matched_unit = product.get("matched_unit") if product is not None else None
         if product is None:
             matches = product_repo.search_products(keyword, active_only=True, limit=1)
             product = matches[0] if matches else None
@@ -336,6 +382,9 @@ class StockView(QWidget):
             return
 
         self._select_or_add_product_in_combo(product)
+        if matched_unit is not None:
+            self._populate_unit_combo(product, select_unit_id=int(matched_unit["id"]))
+            self._on_unit_changed()
         self.qty_spin.setFocus()
         self.qty_spin.selectAll()
         self.barcode_input.clear()
@@ -348,6 +397,9 @@ class StockView(QWidget):
         self.tipe_combo.setEnabled(has_prod)
         self.keterangan_input.setEnabled(has_prod)
         if not has_prod:
+            self.unit_combo.clear()
+            self.unit_combo.setEnabled(False)
+            self.unit_conversion_label.setVisible(False)
             self.update_hpp_cb.setChecked(False)
             self.update_hpp_cb.setEnabled(False)
             self.new_hpp_spin.setEnabled(False)
@@ -362,18 +414,55 @@ class StockView(QWidget):
         self.qty_spin.setDecimals(decimals)
         self.qty_spin.setSingleStep(step)
 
+        self._populate_unit_combo(prod)
+
         stok_str = format_qty(prod["stok"], prod["is_curah"])
         min_str = format_qty(prod["stok_minimum"], prod["is_curah"])
         hpp_str = format_rupiah(prod["harga_beli"])
         tipe_str = "Barang Curah (Desimal)" if is_curah else "Barang Satuan (Bulat)"
         self.product_info_label.setText(
             f"Stok: {stok_str} {prod['satuan']} (Min: {min_str})  |  "
-            f"HPP: {hpp_str}  |  {tipe_str}"
+            f"HPP: {hpp_str}/{prod['satuan']}  |  {tipe_str}"
         )
         self.new_hpp_spin.setValue(float(prod["harga_beli"]))
 
         if self.tipe_combo.currentData() == "opname":
             self.qty_spin.setValue(float(prod["stok"]))
+        self._update_conversion_preview()
+
+    def _on_unit_changed(self) -> None:
+        prod = self._current_product()
+        if prod is None:
+            return
+        _uid, konversi, unit_name = self._current_unit_info()
+        if not self.update_hpp_cb.isChecked():
+            self.new_hpp_spin.setValue(round(float(prod["harga_beli"]) * konversi, 0))
+        self.update_hpp_cb.setText(f"Perbarui HPP (Harga Beli per {unit_name}):")
+        self._update_conversion_preview()
+
+    def _update_conversion_preview(self) -> None:
+        prod = self._current_product()
+        if prod is None:
+            self.unit_conversion_label.setVisible(False)
+            return
+        _uid, konversi, unit_name = self._current_unit_info()
+        if konversi == 1.0:
+            self.unit_conversion_label.setVisible(False)
+            return
+
+        qty = float(self.qty_spin.value())
+        base_qty = round(qty * konversi, 4)
+        base_satuan = str(prod["satuan"])
+        msg = (
+            f"Konversi otomatis: {format_qty(qty, prod['is_curah'])} {unit_name} "
+            f"× {format_qty(konversi, prod['is_curah'])} = "
+            f"{format_qty(base_qty, prod['is_curah'])} {base_satuan}"
+        )
+        if self.update_hpp_cb.isEnabled() and self.update_hpp_cb.isChecked():
+            base_hpp = round(float(self.new_hpp_spin.value()) / konversi, 2)
+            msg += f"  |  HPP dasar tersimpan: {format_rupiah(base_hpp)}/{base_satuan}"
+        self.unit_conversion_label.setText(msg)
+        self.unit_conversion_label.setVisible(True)
 
     def _on_tipe_changed(self) -> None:
         tipe = self.tipe_combo.currentData()
@@ -385,6 +474,8 @@ class StockView(QWidget):
             self.qty_label.setText("Stok Fisik Baru *:")
             self.update_hpp_cb.setChecked(False)
             self.update_hpp_cb.setEnabled(False)
+            if self.unit_combo.count() > 0:
+                self.unit_combo.setCurrentIndex(0)
             if prod is not None:
                 self.qty_spin.setValue(float(prod["stok"]))
         elif tipe == "rusak":
@@ -400,6 +491,7 @@ class StockView(QWidget):
 
     def _on_update_hpp_toggled(self, checked: bool) -> None:
         self.new_hpp_spin.setEnabled(checked and self.update_hpp_cb.isEnabled())
+        self._update_conversion_preview()
 
     def _handle_submit(self) -> None:
         prod = self._current_product()
@@ -408,19 +500,26 @@ class StockView(QWidget):
             return
 
         tipe = str(self.tipe_combo.currentData())
-        qty = float(self.qty_spin.value())
+        raw_qty = float(self.qty_spin.value())
+        _uid, konversi, unit_name = self._current_unit_info()
+        base_qty = round(raw_qty * konversi, 4)
+
         keterangan = self.keterangan_input.text().strip() or f"Mutasi stok ({tipe})"
-        new_hpp: Optional[float] = (
-            float(self.new_hpp_spin.value())
-            if self.update_hpp_cb.isEnabled() and self.update_hpp_cb.isChecked()
-            else None
-        )
+        if konversi != 1.0:
+            qty_str = format_qty(raw_qty, prod["is_curah"])
+            conv_str = format_qty(konversi, prod["is_curah"])
+            keterangan = f"{keterangan} ({qty_str} {unit_name} × {conv_str} {prod['satuan']})"
+
+        new_hpp: Optional[float] = None
+        if self.update_hpp_cb.isEnabled() and self.update_hpp_cb.isChecked():
+            entered_hpp = float(self.new_hpp_spin.value())
+            new_hpp = round(entered_hpp / konversi, 2) if konversi != 1.0 else entered_hpp
 
         try:
             result = product_repo.adjust_stock(
                 product_id=int(prod["id"]),
                 tipe=tipe,
-                qty=qty,
+                qty=base_qty,
                 keterangan=keterangan,
                 user_id=int(self.current_user["id"]),
                 new_harga_beli=new_hpp,
@@ -437,15 +536,22 @@ class StockView(QWidget):
         self.refresh_data()
         self.stock_changed.emit()
 
+        extra_unit_note = ""
+        if konversi != 1.0:
+            extra_unit_note = (
+                f"Input: {format_qty(raw_qty, prod['is_curah'])} {unit_name} "
+                f"= {format_qty(base_qty, prod['is_curah'])} {prod['satuan']}\n"
+            )
         QMessageBox.information(
             self,
             "Mutasi Stok Tersimpan",
             (
                 f"Produk: {prod['nama']}\n"
                 f"Tipe: {tipe.upper()}\n"
+                f"{extra_unit_note}"
                 f"Stok: {format_qty(result['stok_sebelum'], prod['is_curah'])} → "
                 f"{format_qty(result['stok_sesudah'], prod['is_curah'])} {prod['satuan']}\n"
-                f"HPP: {format_rupiah(result['harga_beli'])}"
+                f"HPP Dasar: {format_rupiah(result['harga_beli'])}/{prod['satuan']}"
             ),
         )
 

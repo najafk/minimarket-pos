@@ -104,7 +104,7 @@ def get_by_barcode(
     active_only: bool = True,
     db_path: DbPath = None,
 ) -> Optional[dict]:
-    """Mencari produk berdasarkan barcode/SKU."""
+    """Mencari produk berdasarkan barcode utama atau barcode multi-satuan (Pack/Dus)."""
     cleaned = _normalize_barcode(barcode)
     if cleaned is None:
         return None
@@ -122,7 +122,45 @@ def get_by_barcode(
 
     with closing(database.get_connection(db_path)) as conn:
         row = conn.execute(sql, params).fetchone()
-        return dict(row) if row is not None else None
+        if row is not None:
+            result = dict(row)
+            result["matched_unit"] = None
+            return result
+
+        unit_sql = """
+            SELECT
+                p.*,
+                c.nama_kategori,
+                pu.id AS _unit_id,
+                pu.nama_satuan AS _unit_nama_satuan,
+                pu.konversi AS _unit_konversi,
+                pu.barcode AS _unit_barcode,
+                pu.harga_jual AS _unit_harga_jual
+            FROM product_units pu
+            JOIN products p ON p.id = pu.product_id
+            LEFT JOIN categories c ON p.category_id = c.id
+            WHERE pu.barcode = ?
+        """
+        unit_params: list[Any] = [cleaned]
+        if active_only:
+            unit_sql += " AND p.is_active = 1"
+        unit_sql += ";"
+
+        unit_row = conn.execute(unit_sql, unit_params).fetchone()
+        if unit_row is None:
+            return None
+
+        raw = dict(unit_row)
+        matched_unit = {
+            "id": int(raw.pop("_unit_id")),
+            "product_id": int(raw["id"]),
+            "nama_satuan": str(raw.pop("_unit_nama_satuan")),
+            "konversi": float(raw.pop("_unit_konversi")),
+            "barcode": raw.pop("_unit_barcode"),
+            "harga_jual": float(raw.pop("_unit_harga_jual")),
+        }
+        raw["matched_unit"] = matched_unit
+        return raw
 
 
 def search_products(
@@ -131,7 +169,7 @@ def search_products(
     limit: int = 50,
     db_path: DbPath = None,
 ) -> list[dict]:
-    """Mencari produk berdasarkan potongan nama atau barcode."""
+    """Mencari produk berdasarkan potongan nama, barcode utama, atau barcode multi-satuan."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit harus berupa bilangan bulat lebih besar dari 0.")
 
@@ -140,9 +178,16 @@ def search_products(
         SELECT p.*, c.nama_kategori
         FROM products p
         LEFT JOIN categories c ON p.category_id = c.id
-        WHERE (p.nama LIKE ? OR p.barcode LIKE ?)
+        WHERE (
+            p.nama LIKE ?
+            OR p.barcode LIKE ?
+            OR EXISTS (
+                SELECT 1 FROM product_units pu
+                WHERE pu.product_id = p.id AND pu.barcode LIKE ?
+            )
+        )
     """
-    params: list[Any] = [pattern, pattern]
+    params: list[Any] = [pattern, pattern, pattern]
     if active_only:
         sql += " AND p.is_active = 1"
     sql += " ORDER BY p.nama ASC LIMIT ?;"
@@ -215,6 +260,33 @@ def get_tiers_map(
     return result
 
 
+def get_units_map(
+    product_ids: Sequence[int],
+    db_path: DbPath = None,
+) -> dict[int, list[dict]]:
+    """Mengambil daftar multi-satuan untuk banyak produk sekaligus dalam 1 query (anti N+1)."""
+    unique_ids = sorted({int(pid) for pid in product_ids})
+    if not unique_ids:
+        return {}
+
+    result: dict[int, list[dict]] = {pid: [] for pid in unique_ids}
+    with closing(database.get_connection(db_path)) as conn:
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM product_units
+                WHERE product_id IN ({placeholders})
+                ORDER BY product_id ASC, konversi ASC, nama_satuan ASC;
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                result[int(row["product_id"])].append(dict(row))
+    return result
+
+
 def query_products_page(
     keyword: str = "",
     category_id: Optional[int] = None,
@@ -223,9 +295,10 @@ def query_products_page(
     page: int = 1,
     page_size: int = 100,
     include_tiers: bool = True,
+    include_units: bool = True,
     db_path: DbPath = None,
 ) -> dict:
-    """Mengambil 1 halaman produk + total baris + harga grosir dalam 2-3 query cepat."""
+    """Mengambil 1 halaman produk + total baris + harga grosir & multi-satuan dalam query cepat."""
     safe_size = max(1, min(1000, int(page_size)))
     safe_page = max(1, int(page))
 
@@ -242,8 +315,12 @@ def query_products_page(
     cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
     if cleaned_kw:
         pattern = f"%{cleaned_kw}%"
-        conditions.append("(p.nama LIKE ? OR p.barcode LIKE ?)")
-        params.extend([pattern, pattern])
+        conditions.append(
+            "(p.nama LIKE ? OR p.barcode LIKE ? OR EXISTS ("
+            "SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?"
+            "))"
+        )
+        params.extend([pattern, pattern, pattern])
 
     where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
@@ -273,22 +350,37 @@ def query_products_page(
         items = [dict(row) for row in rows]
 
         tiers_map: dict[int, list[dict]] = {}
-        if include_tiers and items:
+        units_map: dict[int, list[dict]] = {}
+        if items:
             pids = [int(it["id"]) for it in items]
             placeholders = ",".join("?" for _ in pids)
-            tier_rows = conn.execute(
-                f"""
-                SELECT * FROM product_tiers
-                WHERE product_id IN ({placeholders})
-                ORDER BY product_id ASC, min_qty ASC;
-                """,
-                pids,
-            ).fetchall()
-            for tr in tier_rows:
-                tiers_map.setdefault(int(tr["product_id"]), []).append(dict(tr))
+            if include_tiers:
+                tier_rows = conn.execute(
+                    f"""
+                    SELECT * FROM product_tiers
+                    WHERE product_id IN ({placeholders})
+                    ORDER BY product_id ASC, min_qty ASC;
+                    """,
+                    pids,
+                ).fetchall()
+                for tr in tier_rows:
+                    tiers_map.setdefault(int(tr["product_id"]), []).append(dict(tr))
+            if include_units:
+                unit_rows = conn.execute(
+                    f"""
+                    SELECT * FROM product_units
+                    WHERE product_id IN ({placeholders})
+                    ORDER BY product_id ASC, konversi ASC, nama_satuan ASC;
+                    """,
+                    pids,
+                ).fetchall()
+                for ur in unit_rows:
+                    units_map.setdefault(int(ur["product_id"]), []).append(dict(ur))
 
         for it in items:
-            it["tiers"] = tiers_map.get(int(it["id"]), [])
+            pid = int(it["id"])
+            it["tiers"] = tiers_map.get(pid, [])
+            it["units"] = units_map.get(pid, [])
 
     return {
         "items": items,
@@ -386,6 +478,16 @@ def create_product(
     now_str = _now_str()
     with closing(database.get_connection(db_path)) as conn:
         with conn:
+            if cleaned_barcode is not None:
+                unit_conflict = conn.execute(
+                    "SELECT nama_satuan FROM product_units WHERE barcode = ?;",
+                    (cleaned_barcode,),
+                ).fetchone()
+                if unit_conflict is not None:
+                    raise ValueError(
+                        f"Barcode '{cleaned_barcode}' sudah dipakai oleh multi-satuan "
+                        f"'{unit_conflict['nama_satuan']}'."
+                    )
             cursor = conn.execute(
                 """
                 INSERT INTO products (
@@ -470,6 +572,18 @@ def update_product(product_id: int, db_path: DbPath = None, **fields: Any) -> di
             effective_stok = validated.get("stok", float(current["stok"]))
             if effective_is_curah == 0 and not float(effective_stok).is_integer():
                 raise ValueError("Produk non-curah hanya menerima stok bilangan bulat.")
+
+            new_barcode = validated.get("barcode")
+            if new_barcode is not None:
+                unit_conflict = conn.execute(
+                    "SELECT nama_satuan FROM product_units WHERE barcode = ?;",
+                    (new_barcode,),
+                ).fetchone()
+                if unit_conflict is not None:
+                    raise ValueError(
+                        f"Barcode '{new_barcode}' sudah dipakai oleh multi-satuan "
+                        f"'{unit_conflict['nama_satuan']}'."
+                    )
 
             validated["updated_at"] = _now_str()
             assignments = ", ".join(f"{col} = ?" for col in validated)
@@ -561,6 +675,126 @@ def get_product_tiers(product_id: int, db_path: DbPath = None) -> list[dict]:
             SELECT * FROM product_tiers
             WHERE product_id = ?
             ORDER BY min_qty ASC;
+            """,
+            (product_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def set_product_units(
+    product_id: int,
+    units: Sequence[dict],
+    db_path: DbPath = None,
+) -> list[dict]:
+    """Mengganti seluruh multi-satuan (Pack/Lusin/Dus) produk dalam satu transaksi atomik."""
+    parsed_units: list[tuple[str, float, Optional[str], float]] = []
+    seen_names: set[str] = set()
+    seen_barcodes: set[str] = set()
+
+    for entry in units:
+        if not isinstance(entry, dict):
+            raise ValueError("Setiap entri multi-satuan harus berupa dict.")
+        raw_name = entry.get("nama_satuan")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError("Nama satuan tambahan tidak boleh kosong.")
+        nama_satuan = raw_name.strip()
+        name_key = nama_satuan.lower()
+        if name_key in seen_names:
+            raise ValueError(f"Duplikat nama satuan tambahan: '{nama_satuan}'.")
+        seen_names.add(name_key)
+
+        konversi = _validate_number(entry.get("konversi"), "konversi", allow_zero=False)
+        harga_jual = _validate_number(
+            entry.get("harga_jual", 0.0), "harga_jual", allow_zero=True
+        )
+        raw_bc = entry.get("barcode")
+        if raw_bc is not None and not isinstance(raw_bc, str):
+            raise ValueError("Barcode satuan harus berupa teks.")
+        barcode = _normalize_barcode(raw_bc)
+        if barcode is not None:
+            if barcode in seen_barcodes:
+                raise ValueError(f"Duplikat barcode satuan: '{barcode}'.")
+            seen_barcodes.add(barcode)
+
+        parsed_units.append((nama_satuan, konversi, barcode, harga_jual))
+
+    with closing(database.get_connection(db_path)) as conn:
+        with conn:
+            product = conn.execute(
+                "SELECT id, nama, satuan, is_curah FROM products WHERE id = ?;",
+                (product_id,),
+            ).fetchone()
+            if product is None:
+                raise ValueError(f"Produk dengan id={product_id} tidak ditemukan.")
+
+            base_satuan_lower = str(product["satuan"]).strip().lower()
+            is_curah = int(product["is_curah"])
+
+            for nama_satuan, konversi, barcode, _harga in parsed_units:
+                if nama_satuan.lower() == base_satuan_lower:
+                    raise ValueError(
+                        f"Satuan tambahan '{nama_satuan}' tidak boleh sama dengan satuan dasar '{product['satuan']}'."
+                    )
+                if is_curah == 0 and not float(konversi).is_integer():
+                    raise ValueError(
+                        f"Konversi satuan '{nama_satuan}' untuk barang non-curah harus berupa bilangan bulat."
+                    )
+                if barcode is not None:
+                    prod_conflict = conn.execute(
+                        "SELECT nama FROM products WHERE barcode = ?;",
+                        (barcode,),
+                    ).fetchone()
+                    if prod_conflict is not None:
+                        raise ValueError(
+                            f"Barcode satuan '{barcode}' bentrok dengan barcode utama produk '{prod_conflict['nama']}'."
+                        )
+                    other_unit = conn.execute(
+                        """
+                        SELECT pu.nama_satuan, p.nama AS produk_nama
+                        FROM product_units pu
+                        JOIN products p ON p.id = pu.product_id
+                        WHERE pu.barcode = ? AND pu.product_id != ?;
+                        """,
+                        (barcode, product_id),
+                    ).fetchone()
+                    if other_unit is not None:
+                        raise ValueError(
+                            f"Barcode satuan '{barcode}' sudah dipakai oleh "
+                            f"'{other_unit['produk_nama']}' ({other_unit['nama_satuan']})."
+                        )
+
+            conn.execute(
+                "DELETE FROM product_units WHERE product_id = ?;",
+                (product_id,),
+            )
+            for nama_satuan, konversi, barcode, harga_jual in parsed_units:
+                conn.execute(
+                    """
+                    INSERT INTO product_units (product_id, nama_satuan, konversi, barcode, harga_jual)
+                    VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (product_id, nama_satuan, konversi, barcode, harga_jual),
+                )
+
+            rows = conn.execute(
+                """
+                SELECT * FROM product_units
+                WHERE product_id = ?
+                ORDER BY konversi ASC, nama_satuan ASC;
+                """,
+                (product_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+
+def get_product_units(product_id: int, db_path: DbPath = None) -> list[dict]:
+    """Mengambil seluruh satuan tambahan (Pack/Lusin/Dus) untuk satu produk."""
+    with closing(database.get_connection(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM product_units
+            WHERE product_id = ?
+            ORDER BY konversi ASC, nama_satuan ASC;
             """,
             (product_id,),
         ).fetchall()

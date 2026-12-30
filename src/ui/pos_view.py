@@ -791,7 +791,10 @@ class PosView(QWidget):
                         entry["stok_tersedia"] = float(fresh["stok"])
                         try:
                             priced = calculate_item_price(
-                                conn, int(entry["product_id"]), float(entry["qty"])
+                                conn,
+                                int(entry["product_id"]),
+                                float(entry["qty"]),
+                                unit_id=entry.get("unit_id"),
                             )
                             entry.update(priced)
                         except ValueError:
@@ -809,11 +812,15 @@ class PosView(QWidget):
 
         product = product_repo.get_by_barcode(raw_text, active_only=True)
         if product is not None:
+            matched_unit = product.get("matched_unit")
+            unit_id = int(matched_unit["id"]) if matched_unit is not None else None
             qty_hint = int(self.quick_qty_spin.value())
             self.quick_qty_spin.setValue(1.0)
+            is_curah_base = int(product["is_curah"]) == 1 and unit_id is None
             self._add_product_to_cart(
                 product,
-                add_qty=None if int(product["is_curah"]) == 1 else float(max(1, qty_hint)),
+                add_qty=None if is_curah_base else float(max(1, qty_hint)),
+                unit_id=unit_id,
             )
         else:
             self._open_search_dialog(initial_keyword=raw_text)
@@ -827,16 +834,54 @@ class PosView(QWidget):
             self._add_product_to_cart(dialog.selected_product)
         QTimer.singleShot(0, self.focus_barcode_input)
 
-    def _find_cart_index(self, product_id: int) -> Optional[int]:
+    def _find_cart_index(
+        self, product_id: int, unit_id: Optional[int] = None
+    ) -> Optional[int]:
         for idx, item in enumerate(self._cart):
-            if int(item["product_id"]) == int(product_id):
+            if int(item["product_id"]) == int(product_id) and item.get("unit_id") == unit_id:
                 return idx
         return None
+
+    def _cart_base_qty_for_product(
+        self, product_id: int, exclude_idx: Optional[int] = None
+    ) -> float:
+        total = 0.0
+        for idx, item in enumerate(self._cart):
+            if idx == exclude_idx:
+                continue
+            if int(item["product_id"]) == int(product_id):
+                base = item.get("base_qty")
+                if base is None:
+                    base = float(item["qty"]) * float(item.get("unit_conversion", 1.0))
+                total += float(base)
+        return round(total, 4)
+
+    def _resolve_unit_meta(
+        self, product: dict, unit_id: Optional[int]
+    ) -> tuple[float, str, Optional[str]]:
+        if unit_id is None:
+            return 1.0, str(product["satuan"]), product.get("barcode")
+        matched = product.get("matched_unit")
+        if matched is not None and int(matched["id"]) == int(unit_id):
+            return (
+                float(matched["konversi"]),
+                str(matched["nama_satuan"]),
+                matched.get("barcode") or product.get("barcode"),
+            )
+        for u in product_repo.get_product_units(int(product["id"])):
+            if int(u["id"]) == int(unit_id):
+                return (
+                    float(u["konversi"]),
+                    str(u["nama_satuan"]),
+                    u.get("barcode") or product.get("barcode"),
+                )
+        return 1.0, str(product["satuan"]), product.get("barcode")
 
     def _add_product_to_cart(
         self,
         product: dict,
         add_qty: Optional[float] = None,
+        unit_id: Optional[int] = None,
     ) -> None:
         product_id = int(product["id"])
         is_curah = int(product["is_curah"]) == 1
@@ -850,11 +895,13 @@ class PosView(QWidget):
             )
             return
 
-        existing_idx = self._find_cart_index(product_id)
+        existing_idx = self._find_cart_index(product_id, unit_id)
         existing_qty = float(self._cart[existing_idx]["qty"]) if existing_idx is not None else 0.0
+        other_base_qty = self._cart_base_qty_for_product(product_id, exclude_idx=existing_idx)
+        remaining_base_for_line = round(available_stok - other_base_qty, 4)
 
-        if is_curah and add_qty is None:
-            remaining_stok = round(available_stok - existing_qty, 3)
+        if is_curah and add_qty is None and unit_id is None:
+            remaining_stok = round(remaining_base_for_line - existing_qty, 3)
             if remaining_stok <= 0:
                 QMessageBox.warning(
                     self,
@@ -869,47 +916,75 @@ class PosView(QWidget):
                 initial_qty=min(1.0, remaining_stok),
                 max_qty=remaining_stok,
                 title=f"Input Timbangan / Curah — {product['nama']}",
+                selected_unit_id=None,
                 parent=self,
             )
             if qty_dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             chosen_qty = qty_dialog.get_quantity()
+            chosen_unit_id = qty_dialog.get_unit_id()
+            if chosen_unit_id is not None:
+                self._add_product_to_cart(
+                    product, add_qty=chosen_qty, unit_id=chosen_unit_id
+                )
+                return
             target_qty = round(existing_qty + chosen_qty, 3)
         else:
+            unit_conv, unit_name, _bc = self._resolve_unit_meta(product, unit_id)
             step_qty = 1.0 if add_qty is None else float(add_qty)
+            is_decimal_line = is_curah and unit_id is None
             target_qty = (
                 round(existing_qty + step_qty, 3)
-                if is_curah
-                else float(int(existing_qty) + int(step_qty))
+                if is_decimal_line
+                else float(int(round(existing_qty)) + int(round(step_qty)))
             )
-            if target_qty > available_stok:
+            needed_base_qty = round(target_qty * unit_conv, 4)
+            if needed_base_qty > remaining_base_for_line + 1e-9:
                 QMessageBox.warning(
                     self,
                     "Stok Tidak Cukup",
-                    f"Stok '{product['nama']}' hanya tersedia "
-                    f"{format_qty(available_stok, product['is_curah'])} {product['satuan']}.",
+                    f"Stok '{product['nama']}' tersisa "
+                    f"{format_qty(max(0.0, remaining_base_for_line), product['is_curah'])} {product['satuan']}, "
+                    f"tidak cukup untuk {format_qty(target_qty, 1 if is_decimal_line else 0)} {unit_name} "
+                    f"({format_qty(needed_base_qty, product['is_curah'])} {product['satuan']}).",
                 )
                 return
 
-        self._upsert_cart_item(product, target_qty, existing_idx)
+        self._upsert_cart_item(product, target_qty, existing_idx, unit_id=unit_id)
 
     def _upsert_cart_item(
         self,
         product: dict,
         new_qty: float,
         existing_idx: Optional[int],
+        unit_id: Optional[int] = None,
     ) -> None:
         product_id = int(product["id"])
+        duplicate_idx = self._find_cart_index(product_id, unit_id)
+        merge_into_duplicate = (
+            existing_idx is not None
+            and duplicate_idx is not None
+            and duplicate_idx != existing_idx
+        )
+        effective_qty = new_qty
+        if merge_into_duplicate:
+            effective_qty = round(float(self._cart[duplicate_idx]["qty"]) + float(new_qty), 3)
+
         try:
             with closing(database.get_connection()) as conn:
-                priced = calculate_item_price(conn, product_id, new_qty)
+                priced = calculate_item_price(conn, product_id, effective_qty, unit_id=unit_id)
         except ValueError as exc:
             QMessageBox.warning(self, "Validasi Harga/Qty", str(exc))
             return
 
+        _conv, _uname, display_barcode = self._resolve_unit_meta(product, unit_id)
         entry = {
             "product_id": product_id,
-            "barcode": product.get("barcode") or "-",
+            "unit_id": priced["unit_id"],
+            "unit_name": priced["unit_name"],
+            "unit_conversion": priced["unit_conversion"],
+            "base_qty": priced["base_qty"],
+            "barcode": display_barcode or "-",
             "nama": product["nama"],
             "satuan": product["satuan"],
             "is_curah": int(product["is_curah"]),
@@ -922,7 +997,11 @@ class PosView(QWidget):
             "subtotal": priced["subtotal"],
         }
 
-        if existing_idx is not None:
+        if merge_into_duplicate and duplicate_idx is not None and existing_idx is not None:
+            self._cart[duplicate_idx] = entry
+            self._cart.pop(existing_idx)
+            focus_row = duplicate_idx if duplicate_idx < existing_idx else duplicate_idx - 1
+        elif existing_idx is not None:
             self._cart[existing_idx] = entry
             focus_row = existing_idx
         else:
@@ -943,15 +1022,24 @@ class PosView(QWidget):
         for row_idx, item in enumerate(self._cart):
             is_curah = int(item["is_curah"])
             is_grosir = bool(item["is_grosir"])
+            unit_conv = float(item.get("unit_conversion") or 1.0)
+            unit_name = str(item.get("unit_name") or item["satuan"])
+            is_multi_unit = unit_conv != 1.0
+            satuan_disp = (
+                f"{unit_name} (×{format_qty(unit_conv, is_curah)})"
+                if is_multi_unit
+                else unit_name
+            )
+            status_disp = "GROSIR" if is_grosir else ("MULTI" if is_multi_unit else "Normal")
 
             values = [
                 str(row_idx + 1),
                 item["barcode"],
                 item["nama"],
-                format_qty(item["qty"], is_curah),
-                item["satuan"],
+                format_qty(item["qty"], 0 if is_multi_unit else is_curah),
+                satuan_disp,
                 format_rupiah(item["harga_satuan"]),
-                "GROSIR" if is_grosir else "Normal",
+                status_disp,
                 format_rupiah(item["subtotal"]),
             ]
 
@@ -977,6 +1065,17 @@ class PosView(QWidget):
                             cell.setToolTip(
                                 f"Harga grosir aktif (min qty ≥ {format_qty(tier_qty, is_curah)})"
                             )
+                    elif is_multi_unit:
+                        cell.setFont(bold_font)
+                        cell.setBackground(QColor("#EFF6FF"))
+                        cell.setForeground(QColor("#1D4ED8"))
+                        base_qty_str = format_qty(
+                            float(item.get("base_qty", float(item["qty"]) * unit_conv)),
+                            is_curah,
+                        )
+                        cell.setToolTip(
+                            f"Multi-satuan: potong stok {base_qty_str} {item['satuan']}"
+                        )
                     else:
                         cell.setForeground(QColor("#64748B"))
 
@@ -992,7 +1091,9 @@ class PosView(QWidget):
             )
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             del_btn.clicked.connect(
-                lambda _checked=False, pid=int(item["product_id"]): self._remove_cart_item(pid)
+                lambda _checked=False, pid=int(item["product_id"]), uid=item.get("unit_id"): (
+                    self._remove_cart_item(pid, uid)
+                )
             )
             self.cart_table.setCellWidget(row_idx, self.COL_AKSI, del_btn)
             self.cart_table.setRowHeight(row_idx, 34)
@@ -1000,8 +1101,8 @@ class PosView(QWidget):
         if select_row is not None and 0 <= select_row < len(self._cart):
             self.cart_table.selectRow(select_row)
 
-    def _remove_cart_item(self, product_id: int) -> None:
-        idx = self._find_cart_index(product_id)
+    def _remove_cart_item(self, product_id: int, unit_id: Optional[int] = None) -> None:
+        idx = self._find_cart_index(product_id, unit_id)
         if idx is None:
             return
         self._cart.pop(idx)
@@ -1026,21 +1127,29 @@ class PosView(QWidget):
             self.cart_table.selectRow(row)
 
         entry = self._cart[row]
-        fresh_product = product_repo.get_product(int(entry["product_id"]))
+        pid = int(entry["product_id"])
+        fresh_product = product_repo.get_product(pid)
         if fresh_product is None:
             QMessageBox.warning(self, "Produk Tidak Ditemukan", "Produk sudah dihapus.")
             return
 
+        other_base = self._cart_base_qty_for_product(pid, exclude_idx=row)
+        max_base_for_line = max(0.0, round(float(fresh_product["stok"]) - other_base, 4))
+
         dialog = QuantityDialog(
             product=fresh_product,
             initial_qty=float(entry["qty"]),
-            max_qty=float(fresh_product["stok"]),
-            title=f"Ubah Qty (F2) — {fresh_product['nama']}",
+            max_qty=max_base_for_line,
+            title=f"Ubah Qty / Satuan (F2) — {fresh_product['nama']}",
+            selected_unit_id=entry.get("unit_id"),
             parent=self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             new_qty = dialog.get_quantity()
-            self._upsert_cart_item(fresh_product, new_qty, existing_idx=row)
+            new_unit_id = dialog.get_unit_id()
+            self._upsert_cart_item(
+                fresh_product, new_qty, existing_idx=row, unit_id=new_unit_id
+            )
 
         QTimer.singleShot(0, self.focus_barcode_input)
 
@@ -1302,11 +1411,13 @@ class PosView(QWidget):
                 return
             bayar = round(float(self.dp_spin.value()), 2)
 
-        grosir_map = {
-            int(item["product_id"]): bool(item["is_grosir"]) for item in self._cart
-        }
+        grosir_flags = [bool(item["is_grosir"]) for item in self._cart]
         payload_items = [
-            {"product_id": int(item["product_id"]), "qty": float(item["qty"])}
+            {
+                "product_id": int(item["product_id"]),
+                "qty": float(item["qty"]),
+                "unit_id": item.get("unit_id"),
+            }
             for item in self._cart
         ]
 
@@ -1334,8 +1445,10 @@ class PosView(QWidget):
             fresh_cust = customer_repo.get_customer(int(trx["customer_id"]))
             if fresh_cust is not None:
                 trx["customer_nama"] = fresh_cust["nama"]
-        for trx_item in trx.get("items", []):
-            trx_item["is_grosir"] = grosir_map.get(int(trx_item["product_id"]), False)
+        for idx_item, trx_item in enumerate(trx.get("items", [])):
+            trx_item["is_grosir"] = (
+                grosir_flags[idx_item] if idx_item < len(grosir_flags) else False
+            )
 
         self._reset_cart()
         self.refresh_data()
@@ -1437,22 +1550,45 @@ class PosView(QWidget):
         items_raw = hold_data.get("items") or []
         restored: list[dict] = []
         skipped_notes: list[str] = []
+        allocated_base: dict[int, float] = {}
 
         with closing(database.get_connection()) as conn:
             for item in items_raw:
                 pid = int(item["product_id"])
                 req_qty = float(item["qty"])
+                raw_uid = item.get("unit_id")
+                unit_id: Optional[int] = int(raw_uid) if raw_uid is not None else None
+
                 fresh = product_repo.get_product(pid)
                 if fresh is None or int(fresh.get("is_active", 1)) == 0:
                     skipped_notes.append(f"- {item.get('nama', pid)}: produk sudah nonaktif/dihapus.")
                     continue
-                avail = float(fresh["stok"])
-                if avail <= 0:
+                avail_total = float(fresh["stok"])
+                remaining_base = round(avail_total - allocated_base.get(pid, 0.0), 4)
+                if remaining_base <= 0:
                     skipped_notes.append(f"- {fresh['nama']}: stok habis.")
                     continue
-                use_qty = min(req_qty, avail)
-                if int(fresh["is_curah"]) == 0:
-                    use_qty = float(int(use_qty))
+
+                unit_conv = 1.0
+                display_bc = fresh.get("barcode") or "-"
+                if unit_id is not None:
+                    unit_row = conn.execute(
+                        "SELECT * FROM product_units WHERE id = ? AND product_id = ?;",
+                        (unit_id, pid),
+                    ).fetchone()
+                    if unit_row is None:
+                        skipped_notes.append(
+                            f"- {fresh['nama']}: satuan '{item.get('unit_name', '')}' sudah dihapus, dikembalikan ke satuan dasar."
+                        )
+                        unit_id = None
+                    else:
+                        unit_conv = float(unit_row["konversi"])
+                        display_bc = unit_row["barcode"] or display_bc
+
+                max_in_unit = remaining_base / unit_conv if unit_conv > 0 else 0.0
+                use_qty = min(req_qty, max_in_unit)
+                if int(fresh["is_curah"]) == 0 or unit_id is not None:
+                    use_qty = float(int(use_qty + 1e-9))
                 if use_qty <= 0:
                     skipped_notes.append(f"- {fresh['nama']}: stok tidak mencukupi.")
                     continue
@@ -1460,15 +1596,22 @@ class PosView(QWidget):
                     skipped_notes.append(
                         f"- {fresh['nama']}: qty disesuaikan dari {req_qty} menjadi {use_qty} (mengikuti stok)."
                     )
-                priced = calculate_item_price(conn, pid, use_qty)
+                priced = calculate_item_price(conn, pid, use_qty, unit_id=unit_id)
+                allocated_base[pid] = round(
+                    allocated_base.get(pid, 0.0) + float(priced["base_qty"]), 4
+                )
                 restored.append(
                     {
                         "product_id": pid,
-                        "barcode": fresh.get("barcode") or "-",
+                        "unit_id": priced["unit_id"],
+                        "unit_name": priced["unit_name"],
+                        "unit_conversion": priced["unit_conversion"],
+                        "base_qty": priced["base_qty"],
+                        "barcode": display_bc,
                         "nama": fresh["nama"],
                         "satuan": fresh["satuan"],
                         "is_curah": int(fresh["is_curah"]),
-                        "stok_tersedia": avail,
+                        "stok_tersedia": avail_total,
                         "qty": priced["qty"],
                         "harga_beli": priced["harga_beli"],
                         "harga_satuan": priced["harga_satuan"],

@@ -62,8 +62,8 @@ class ProductDialog(QDialog):
         self.setWindowTitle(
             f"Edit Produk — {product['nama']}" if self.is_edit else "Tambah Produk Baru"
         )
-        self.setMinimumSize(580, 460)
-        self.resize(650, 560)
+        self.setMinimumSize(620, 500)
+        self.resize(700, 620)
         self._build_ui()
         self._load_categories()
         if self.is_edit:
@@ -140,7 +140,7 @@ class ProductDialog(QDialog):
         form.addRow("Barcode / SKU:", self.barcode_input)
         form.addRow("Nama Produk *:", self.nama_input)
         form.addRow("Kategori:", cat_row)
-        form.addRow("Satuan *:", self.satuan_combo)
+        form.addRow("Satuan Dasar *:", self.satuan_combo)
         form.addRow("", self.is_curah_checkbox)
         form.addRow("HPP (Harga Beli):", self.harga_beli_spin)
         form.addRow("Harga Jual Normal:", self.harga_jual_spin)
@@ -168,7 +168,7 @@ class ProductDialog(QDialog):
         tier_layout.setSpacing(8)
 
         tier_hint = QLabel(
-            "Tambahkan tingkatan harga berdasarkan minimal jumlah beli "
+            "Tambahkan tingkatan harga berdasarkan minimal jumlah beli pada satuan dasar "
             "(contoh: min qty 10 → Rp 2.700, min qty 24 → Rp 2.500)."
         )
         tier_hint.setObjectName("MutedLabel")
@@ -199,10 +199,64 @@ class ProductDialog(QDialog):
         self.tiers_table.verticalHeader().setVisible(False)
         self.tiers_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tiers_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tiers_table.setMinimumHeight(110)
+        self.tiers_table.setMinimumHeight(105)
         tier_layout.addWidget(self.tiers_table)
 
-        content_layout.addWidget(tier_group, 1)
+        content_layout.addWidget(tier_group)
+
+        # === Multi-Satuan Tambahan (Pack / Lusin / Dus) ===
+        unit_group = QGroupBox("Multi-Satuan Tambahan — Pack / Lusin / Dus (Opsional)")
+        unit_layout = QVBoxLayout(unit_group)
+        unit_layout.setSpacing(8)
+
+        unit_hint = QLabel(
+            "Daftarkan satuan lebih besar dengan isi konversi ke satuan dasar "
+            "(mis. 'pack' isi 10 pcs, 'dus' isi 40 pcs) dan barcode kemasan masing-masing. "
+            "Saat terjual atau restok dalam dus/pack, stok otomatis terkonversi ke satuan dasar."
+        )
+        unit_hint.setObjectName("MutedLabel")
+        unit_hint.setWordWrap(True)
+        unit_layout.addWidget(unit_hint)
+
+        unit_actions = QHBoxLayout()
+        self.add_unit_btn = QPushButton("+ Tambah Satuan")
+        self.add_unit_btn.setAutoDefault(False)
+        self.add_unit_btn.clicked.connect(lambda: self._add_unit_row())
+        self.remove_unit_btn = QPushButton("Hapus Satuan Terpilih")
+        self.remove_unit_btn.setAutoDefault(False)
+        self.remove_unit_btn.setObjectName("DangerButton")
+        self.remove_unit_btn.clicked.connect(self._remove_selected_unit)
+        unit_actions.addWidget(self.add_unit_btn)
+        unit_actions.addWidget(self.remove_unit_btn)
+        unit_actions.addStretch(1)
+        unit_layout.addLayout(unit_actions)
+
+        self.units_table = QTableWidget(0, 4)
+        self.units_table.setHorizontalHeaderLabels(
+            ["Nama Satuan", "Isi (Konversi)", "Barcode Satuan", "Harga Jual (Rp)"]
+        )
+        self.units_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Interactive
+        )
+        self.units_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Interactive
+        )
+        self.units_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.Stretch
+        )
+        self.units_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.Interactive
+        )
+        self.units_table.setColumnWidth(0, 110)
+        self.units_table.setColumnWidth(1, 105)
+        self.units_table.setColumnWidth(3, 145)
+        self.units_table.verticalHeader().setVisible(False)
+        self.units_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.units_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.units_table.setMinimumHeight(115)
+        unit_layout.addWidget(self.units_table)
+
+        content_layout.addWidget(unit_group)
         scroll.setWidget(scroll_content)
         main_layout.addWidget(scroll, 1)
 
@@ -269,6 +323,12 @@ class ProductDialog(QDialog):
                 qty_widget.setDecimals(decimals)
                 qty_widget.setSingleStep(step)
 
+        for row in range(self.units_table.rowCount()):
+            conv_widget = self.units_table.cellWidget(row, 1)
+            if isinstance(conv_widget, QDoubleSpinBox):
+                conv_widget.setDecimals(decimals)
+                conv_widget.setSingleStep(step)
+
     def _add_tier_row(
         self,
         min_qty: float = 10.0,
@@ -306,6 +366,65 @@ class ProductDialog(QDialog):
         if row >= 0:
             self.tiers_table.removeRow(row)
 
+    def _add_unit_row(
+        self,
+        nama_satuan: str = "",
+        konversi: float = 12.0,
+        barcode: str = "",
+        harga_jual: Optional[float] = None,
+    ) -> None:
+        row = self.units_table.rowCount()
+        self.units_table.insertRow(row)
+
+        name_combo = QComboBox()
+        name_combo.setEditable(True)
+        name_combo.addItems(["pack", "lusin", "dus", "karton", "slop", "renceng", "box"])
+        if nama_satuan:
+            idx = name_combo.findText(nama_satuan)
+            if idx >= 0:
+                name_combo.setCurrentIndex(idx)
+            else:
+                name_combo.setEditText(nama_satuan)
+        else:
+            preset_order = ["pack", "lusin", "dus", "karton"]
+            name_combo.setCurrentText(preset_order[min(row, len(preset_order) - 1)])
+
+        is_curah = self.is_curah_checkbox.isChecked()
+        conv_spin = FlexDoubleSpinBox()
+        conv_spin.setRange(0.001 if is_curah else 1.0, 100_000.0)
+        conv_spin.setDecimals(3 if is_curah else 0)
+        conv_spin.setSingleStep(0.5 if is_curah else 1.0)
+        conv_spin.setValue(float(konversi))
+
+        bc_input = QLineEdit()
+        bc_input.setPlaceholderText("Barcode kemasan (opsional)")
+        if barcode:
+            bc_input.setText(barcode)
+
+        price_spin = FlexDoubleSpinBox()
+        price_spin.setRange(0.0, 100_000_000.0)
+        price_spin.setDecimals(0)
+        price_spin.setSingleStep(500.0)
+        price_spin.setPrefix("Rp ")
+        price_spin.setGroupSeparatorShown(True)
+        default_price = (
+            float(harga_jual)
+            if harga_jual is not None
+            else round(self.harga_jual_spin.value() * float(konversi), 0)
+        )
+        price_spin.setValue(default_price)
+
+        self.units_table.setCellWidget(row, 0, name_combo)
+        self.units_table.setCellWidget(row, 1, conv_spin)
+        self.units_table.setCellWidget(row, 2, bc_input)
+        self.units_table.setCellWidget(row, 3, price_spin)
+        self.units_table.setRowHeight(row, 38)
+
+    def _remove_selected_unit(self) -> None:
+        row = self.units_table.currentRow()
+        if row >= 0:
+            self.units_table.removeRow(row)
+
     def _populate_fields(self) -> None:
         assert self.product is not None
         self.barcode_input.setText(self.product.get("barcode") or "")
@@ -334,11 +453,21 @@ class ProductDialog(QDialog):
         self.stok_min_spin.setValue(float(self.product.get("stok_minimum", 5.0)))
         self.is_active_checkbox.setChecked(bool(self.product.get("is_active", 1)))
 
-        tiers = product_repo.get_product_tiers(int(self.product["id"]))
+        pid = int(self.product["id"])
+        tiers = product_repo.get_product_tiers(pid)
         for tier in tiers:
             self._add_tier_row(
                 min_qty=float(tier["min_qty"]),
                 harga_satuan=float(tier["harga_satuan"]),
+            )
+
+        units = product_repo.get_product_units(pid)
+        for unit in units:
+            self._add_unit_row(
+                nama_satuan=str(unit["nama_satuan"]),
+                konversi=float(unit["konversi"]),
+                barcode=str(unit.get("barcode") or ""),
+                harga_jual=float(unit["harga_jual"]),
             )
 
     def _collect_tiers(self) -> list[tuple[float, float]]:
@@ -363,6 +492,61 @@ class ProductDialog(QDialog):
             tiers.append((min_qty, harga_satuan))
         return tiers
 
+    def _collect_units(self, base_satuan: str, base_barcode: Optional[str]) -> list[dict]:
+        units: list[dict] = []
+        seen_names: set[str] = set()
+        seen_barcodes: set[str] = set()
+        base_lower = base_satuan.strip().lower()
+
+        for row in range(self.units_table.rowCount()):
+            name_widget = self.units_table.cellWidget(row, 0)
+            conv_widget = self.units_table.cellWidget(row, 1)
+            bc_widget = self.units_table.cellWidget(row, 2)
+            price_widget = self.units_table.cellWidget(row, 3)
+            if (
+                not isinstance(name_widget, QComboBox)
+                or not isinstance(conv_widget, QDoubleSpinBox)
+                or not isinstance(bc_widget, QLineEdit)
+                or not isinstance(price_widget, QDoubleSpinBox)
+            ):
+                continue
+
+            nama_satuan = name_widget.currentText().strip()
+            if not nama_satuan:
+                raise ValueError(f"Baris multi-satuan #{row + 1}: Nama satuan wajib diisi.")
+            if nama_satuan.lower() == base_lower:
+                raise ValueError(
+                    f"Baris multi-satuan #{row + 1}: '{nama_satuan}' sama dengan satuan dasar '{base_satuan}'."
+                )
+            if nama_satuan.lower() in seen_names:
+                raise ValueError(f"Duplikat nama multi-satuan: '{nama_satuan}'.")
+            seen_names.add(nama_satuan.lower())
+
+            konversi = float(conv_widget.value())
+            if konversi <= 0:
+                raise ValueError(f"Baris multi-satuan #{row + 1}: Isi konversi harus > 0.")
+
+            barcode = bc_widget.text().strip() or None
+            if barcode is not None:
+                if base_barcode is not None and barcode == base_barcode:
+                    raise ValueError(
+                        f"Barcode satuan '{nama_satuan}' tidak boleh sama dengan barcode utama produk."
+                    )
+                if barcode in seen_barcodes:
+                    raise ValueError(f"Duplikat barcode multi-satuan: '{barcode}'.")
+                seen_barcodes.add(barcode)
+
+            harga_jual = float(price_widget.value())
+            units.append(
+                {
+                    "nama_satuan": nama_satuan,
+                    "konversi": konversi,
+                    "barcode": barcode,
+                    "harga_jual": harga_jual,
+                }
+            )
+        return units
+
     def _handle_save(self) -> None:
         nama = self.nama_input.text().strip()
         satuan = self.satuan_combo.currentText().strip()
@@ -376,8 +560,9 @@ class ProductDialog(QDialog):
             return
 
         try:
-            tiers = self._collect_tiers()
             barcode = self.barcode_input.text().strip() or None
+            tiers = self._collect_tiers()
+            units = self._collect_units(base_satuan=satuan, base_barcode=barcode)
             category_id = self.category_combo.currentData()
             is_curah = 1 if self.is_curah_checkbox.isChecked() else 0
             harga_beli = float(self.harga_beli_spin.value())
@@ -417,13 +602,18 @@ class ProductDialog(QDialog):
                     is_active=is_active,
                     initial_stock_user_id=init_uid,
                 )
+                # Jika simpan multi-satuan gagal karena validasi DB, klik Simpan ulang akan update (bukan duplikat).
+                self.product = saved
+                self.is_edit = True
+                self.stok_spin.setEnabled(False)
 
             product_repo.set_product_tiers(int(saved["id"]), tiers)
+            product_repo.set_product_units(int(saved["id"]), units)
         except sqlite3.IntegrityError:
             QMessageBox.warning(
                 self,
                 "Barcode Duplikat",
-                "Barcode / SKU tersebut sudah digunakan oleh produk lain.",
+                "Barcode / SKU tersebut sudah digunakan oleh produk atau satuan lain.",
             )
             self.barcode_input.setFocus()
             return
@@ -1159,6 +1349,7 @@ class ProductsView(QWidget):
             page=self._current_page,
             page_size=self._page_size,
             include_tiers=True,
+            include_units=True,
         )
 
         items: list[dict] = page_data["items"]
@@ -1182,6 +1373,22 @@ class ProductsView(QWidget):
                 stok = float(prod["stok"])
                 stok_min = float(prod["stok_minimum"])
                 tiers_text = self._format_tiers_from_list(prod.get("tiers") or [], is_curah)
+                extra_units = prod.get("units") or []
+                satuan_text = (
+                    f"{prod['satuan']} (+{len(extra_units)})"
+                    if extra_units
+                    else str(prod["satuan"])
+                )
+                units_tooltip = ""
+                if extra_units:
+                    tip_lines = [f"Satuan dasar: {prod['satuan']}"]
+                    for u in extra_units:
+                        bc_part = f" [{u['barcode']}]" if u.get("barcode") else ""
+                        tip_lines.append(
+                            f"• {u['nama_satuan']} (×{format_qty(u['konversi'], is_curah)} {prod['satuan']}): "
+                            f"{format_rupiah(u['harga_jual'])}{bc_part}"
+                        )
+                    units_tooltip = "\n".join(tip_lines)
 
                 if not is_active:
                     status_text = "Nonaktif"
@@ -1196,7 +1403,7 @@ class ProductsView(QWidget):
                     prod.get("barcode") or "-",
                     prod["nama"],
                     prod.get("nama_kategori") or "-",
-                    prod["satuan"],
+                    satuan_text,
                     "Curah" if is_curah else "Satuan",
                     format_rupiah(prod["harga_beli"]),
                     format_rupiah(prod["harga_jual"]),
@@ -1217,6 +1424,9 @@ class ProductsView(QWidget):
 
                 for col_idx, text in enumerate(values):
                     item = QTableWidgetItem(text)
+                    if col_idx == self.COL_SATUAN and units_tooltip:
+                        item.setToolTip(units_tooltip)
+                        item.setFont(bold_font)
                     if col_idx in (
                         self.COL_HPP,
                         self.COL_HARGA_JUAL,

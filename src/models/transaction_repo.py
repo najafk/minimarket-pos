@@ -74,11 +74,13 @@ def create_transaction(
     bayar_val = _validate_non_negative_amount(bayar, "bayar")
     diskon_val = _validate_non_negative_amount(diskon, "diskon")
 
-    normalized_items: list[tuple[int, float]] = []
+    normalized_items: list[tuple[int, float, Optional[int]]] = []
     for item in items:
         if not isinstance(item, dict) or "product_id" not in item or "qty" not in item:
             raise ValueError("Setiap item wajib berupa dict dengan 'product_id' dan 'qty'.")
-        normalized_items.append((item["product_id"], item["qty"]))
+        raw_uid = item.get("unit_id")
+        uid_val = int(raw_uid) if raw_uid is not None else None
+        normalized_items.append((int(item["product_id"]), item["qty"], uid_val))
 
     with closing(database.get_connection(db_path)) as conn:
         with conn:
@@ -93,9 +95,9 @@ def create_transaction(
             requested_qty_by_product: dict[int, float] = defaultdict(float)
             product_meta: dict[int, sqlite3.Row] = {}
 
-            for product_id, qty in normalized_items:
+            for product_id, qty, unit_id in normalized_items:
                 product = conn.execute(
-                    "SELECT id, nama, stok, is_active FROM products WHERE id = ?;",
+                    "SELECT id, nama, satuan, stok, is_active FROM products WHERE id = ?;",
                     (product_id,),
                 ).fetchone()
                 if product is None:
@@ -103,9 +105,9 @@ def create_transaction(
                 if int(product["is_active"]) == 0:
                     raise ValueError(f"Produk '{product['nama']}' sedang nonaktif.")
 
-                priced = calculate_item_price(conn, product_id, qty)
+                priced = calculate_item_price(conn, product_id, qty, unit_id=unit_id)
                 priced_items.append(priced)
-                requested_qty_by_product[int(product_id)] += priced["qty"]
+                requested_qty_by_product[int(product_id)] += float(priced["base_qty"])
                 product_meta[int(product_id)] = product
 
             for pid, total_qty in requested_qty_by_product.items():
@@ -114,7 +116,8 @@ def create_transaction(
                 if available < needed:
                     raise ValueError(
                         f"Stok '{product_meta[pid]['nama']}' tidak mencukupi "
-                        f"(tersedia {available}, diminta {needed})."
+                        f"(tersedia {available} {product_meta[pid]['satuan']}, "
+                        f"diminta {needed} {product_meta[pid]['satuan']})."
                     )
 
             subtotal = round(sum(item["subtotal"] for item in priced_items), 2)
@@ -185,21 +188,31 @@ def create_transaction(
 
             for priced in priced_items:
                 pid = priced["product_id"]
+                base_qty = float(priced["base_qty"])
+                unit_conv = float(priced["unit_conversion"])
+                unit_name = priced["unit_name"]
+                unit_qty = float(priced["unit_qty"])
+                eff_jual = float(priced["effective_base_price"])
+
                 conn.execute(
                     """
                     INSERT INTO transaction_items (
                         transaction_id, product_id, qty,
-                        harga_beli_saat_itu, harga_jual_saat_itu, subtotal
+                        harga_beli_saat_itu, harga_jual_saat_itu, subtotal,
+                        unit_name, unit_qty, unit_conversion
                     )
-                    VALUES (?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         transaction_id,
                         pid,
-                        priced["qty"],
+                        base_qty,
                         priced["harga_beli"],
-                        priced["harga_satuan"],
+                        eff_jual,
                         priced["subtotal"],
+                        unit_name,
+                        unit_qty,
+                        unit_conv,
                     ),
                 )
                 conn.execute(
@@ -208,14 +221,19 @@ def create_transaction(
                     SET stok = ROUND(stok - ?, 4), updated_at = ?
                     WHERE id = ?;
                     """,
-                    (priced["qty"], now_str, pid),
+                    (base_qty, now_str, pid),
+                )
+                ket_move = (
+                    f"Penjualan {nomor_struk} ({unit_qty:g} {unit_name} = {base_qty:g} {product_meta[pid]['satuan']})"
+                    if unit_conv != 1.0
+                    else f"Penjualan {nomor_struk}"
                 )
                 conn.execute(
                     """
                     INSERT INTO stock_movements (product_id, tipe, qty, keterangan, user_id, created_at)
                     VALUES (?, 'keluar', ?, ?, ?, ?);
                     """,
-                    (pid, priced["qty"], f"Penjualan {nomor_struk}", user_id, now_str),
+                    (pid, base_qty, ket_move, user_id, now_str),
                 )
 
             if sisa_utang > 0 and customer_id is not None:
@@ -234,7 +252,7 @@ def create_transaction(
             ).fetchone()
             item_rows = conn.execute(
                 """
-                SELECT ti.*, p.nama, p.barcode, p.satuan
+                SELECT ti.*, p.nama, p.barcode, p.satuan, p.is_curah
                 FROM transaction_items ti
                 JOIN products p ON p.id = ti.product_id
                 WHERE ti.transaction_id = ?

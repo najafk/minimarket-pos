@@ -232,20 +232,34 @@ def format_receipt_text(
         ):
             lines.append(wrapped_name)
 
-        qty_str = _format_qty(float(item.get("qty", 0.0)))
-        satuan = str(item.get("satuan") or "").strip()
+        base_qty = float(item.get("qty", 0.0))
         harga_satuan = float(
             item.get("harga_jual_saat_itu", item.get("harga_satuan", 0.0))
         )
         item_subtotal = float(
             item.get(
                 "subtotal",
-                round(float(item.get("qty", 0.0)) * harga_satuan, 2),
+                round(base_qty * harga_satuan, 2),
             )
         )
 
-        qty_part = f"{qty_str} {satuan}" if satuan else qty_str
-        detail_left = f"  {qty_part} x {_format_money(harga_satuan)}"
+        unit_conv = float(item.get("unit_conversion") or 1.0)
+        unit_name_val = str(item.get("unit_name") or "").strip()
+        unit_qty_raw = item.get("unit_qty")
+        if unit_conv != 1.0 and unit_name_val and unit_qty_raw is not None:
+            display_qty = float(unit_qty_raw)
+            display_satuan = unit_name_val
+            display_price = (
+                round(item_subtotal / display_qty, 2) if display_qty > 0 else harga_satuan
+            )
+        else:
+            display_qty = base_qty
+            display_satuan = str(item.get("satuan") or "").strip()
+            display_price = harga_satuan
+
+        qty_str = _format_qty(display_qty)
+        qty_part = f"{qty_str} {display_satuan}" if display_satuan else qty_str
+        detail_left = f"  {qty_part} x {_format_money(display_price)}"
         detail_right = _format_money(item_subtotal)
         lines.append(_lr_line(detail_left, detail_right, width))
 
